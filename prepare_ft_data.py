@@ -5,7 +5,7 @@ from flash_api import ask_flash
 import time
 
 MIN_SENTENCES = 4
-NUM_THREADS = 12
+NUM_THREADS = 24
 
 
 def load_data(filepath, subset_path):
