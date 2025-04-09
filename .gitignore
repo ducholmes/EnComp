@@ -1,3 +1,6 @@
 hqa/
 data/
 __pycache__/
+logs/
+wandb/
+saved_models/
