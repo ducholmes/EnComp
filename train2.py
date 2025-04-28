@@ -30,9 +30,6 @@ def train(args):
     if torch.cuda.is_available():
         device = torch.device("cuda")
         print(f"Using GPU: {torch.cuda.get_device_name(0)}")
-        use_amp = args.fp16
-        if use_amp:
-            print("Using FP16")
     else:
         device = torch.device("cpu")
         print("Using CPU")
@@ -318,7 +315,6 @@ if __name__ == "__main__":
         default=1,
         help="Num of subprocesses for dataload.",
     )
-    parser.add_argument("--fp16", action="store_true")
 
     parser.add_argument(
         "--margin_m1",
