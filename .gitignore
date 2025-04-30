@@ -4,3 +4,4 @@ __pycache__/
 logs/
 wandb/
 saved_models/
+results/

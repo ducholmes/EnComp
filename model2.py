@@ -1,4 +1,4 @@
-# model.py
+# model.py the simpler HEAD model
 
 import torch
 import torch.nn as nn
