@@ -16,6 +16,7 @@ from sklearn.metrics import (
 
 # Import your inference function
 from infer import run_inference
+from tqdm import tqdm
 from model2 import TextProbNet  # Import your model class
 
 
@@ -49,10 +50,8 @@ def evaluate_model(
     all_predicted_labels = []
     processed_examples = []
 
-    # Process each example in the test set
-    for i, example in enumerate(test_data):
-        if i % 10 == 0:
-            print(f"Processing example {i}/{len(test_data)}...")
+    # Process each example in the test set with a progress bar
+    for i, example in enumerate(tqdm(test_data, desc="Processing examples", unit="example")):
 
         # Run inference on the example
         result = run_inference(
@@ -126,6 +125,7 @@ def main():
     parser.add_argument("--percentile_threshold", type=float, default=75.0)
     parser.add_argument("--min_delta", type=float, default=0.01)
     parser.add_argument("--max_length", type=int, default=1600)
+    parser.add_argument("--split", type=float, default=0.9)
 
     args = parser.parse_args()
 
@@ -169,7 +169,7 @@ def main():
         return
 
     # Simple train/validation split
-    split_idx = int(len(raw_data) * 0.9)
+    split_idx = int(len(raw_data) * args.split)
     train_data = raw_data[:split_idx]
     test_data = raw_data[split_idx:]
     print(f"Data split: {len(train_data)} train, {len(test_data)} test examples.")
