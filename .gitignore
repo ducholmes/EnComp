@@ -4,4 +4,6 @@ __pycache__/
 logs/
 wandb/
 saved_models/
+saved_lora/
 results/
+results_lora/
