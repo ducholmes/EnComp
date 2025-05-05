@@ -410,8 +410,8 @@ if __name__ == "__main__":
 
     # --- Data Args ---
     parser.add_argument("data_path", type=str, help="Path to the JSON data file.")
-    parser.add_argument("--saved_models", type=str, default=None, help="Directory to save model checkpoints.")
-    parser.add_argument("--max_seq_length", type=int, default=1600, help="Maximum sequence length.")
+    parser.add_argument("--saved_models", type=str, default="saved", help="Directory to save model checkpoints.")
+    parser.add_argument("--max_seq_length", type=int, default=1930, help="Maximum sequence length.")
 
     # --- Model Args ---
     parser.add_argument("--model_name", type=str, default="answerdotai/ModernBERT-large", help="Base HuggingFace model.")
