@@ -178,8 +178,8 @@ def main():
     parser = argparse.ArgumentParser(description="Evaluate sentence importance model")
     parser.add_argument("model_path", type=str, help="Path to the model checkpoint")
     parser.add_argument("data_path", type=str, help="Path to the input JSON data file")
-    parser.add_argument("--output_dir", type=str, default="./results")
-    parser.add_argument("--percentile_threshold", type=float, default=75.0)
+    parser.add_argument("--output", type=str, default="./results")
+    parser.add_argument("--p_threshold", type=float, default=75.0)
     parser.add_argument("--min_delta", type=float, default=0.01)
     parser.add_argument("--max_length", type=int, default=1600)
     parser.add_argument("--split", type=float, default=0.9)
@@ -187,7 +187,7 @@ def main():
     args = parser.parse_args()
 
     # Create output directory if it doesn't exist
-    os.makedirs(args.output_dir, exist_ok=True)
+    os.makedirs(args.output, exist_ok=True)
 
     # Load tokenizer
     print(f"Loading tokenizer from: {args.model_path}")
@@ -220,7 +220,7 @@ def main():
 
     # Evaluate on test data
     print("\nEvaluating model on test data...")
-    output_predictions_path = os.path.join(args.output_dir, "predictions.json")
+    output_predictions_path = os.path.join(args.output, "predictions.json")
 
     metrics = evaluate_model(
         test_data=test_data,
@@ -228,13 +228,13 @@ def main():
         model_path=args.model_path,
         tokenizer=tokenizer,
         max_length=args.max_length,
-        delta_percentile_threshold=args.percentile_threshold,
+        delta_percentile_threshold=args.p_threshold,
         min_positive_delta=args.min_delta,
         output_predictions_path=output_predictions_path,
     )
 
     # Save metrics
-    metrics_path = os.path.join(args.output_dir, "metrics.json")
+    metrics_path = os.path.join(args.output, "metrics.json")
     with open(metrics_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
 

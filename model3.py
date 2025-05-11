@@ -307,67 +307,123 @@ class TextProbNet(nn.Module):
 
     @classmethod
     def from_pretrained(cls, pretrained_path, *model_args, **kwargs):
-        """Loads model state dict and custom config."""
-        print(f"Loading model configuration and state_dict from {pretrained_path}")
+        """
+        Loads model state dict.
+        Handles both direct saves from TextProbNet (using custom_config.json)
+        and merged models (using config.json with a nested custom_model_config).
+        """
+        print(f"Loading TextProbNet configuration and state_dict from {pretrained_path}")
 
-        # Load custom config first
-        config_path = os.path.join(pretrained_path, "custom_config.json")
-        if not os.path.exists(config_path):
+        # Prefer 'config.json' for merged models, fallback to 'custom_config.json'
+        main_config_path = os.path.join(pretrained_path, "config.json")
+        legacy_custom_config_path = os.path.join(pretrained_path, "custom_config.json")
+
+        actual_config_path = None
+        is_merged_config_format = False
+
+        if os.path.exists(main_config_path):
+            actual_config_path = main_config_path
+            print(f"Found 'config.json'. Will check for 'custom_model_config' structure.")
+        elif os.path.exists(legacy_custom_config_path):
+            actual_config_path = legacy_custom_config_path
+            print(f"Found 'custom_config.json'. Assuming direct TextProbNet save format.")
+        else:
             raise FileNotFoundError(
-                f"Custom config file not found at {config_path}. Cannot load model."
+                f"Configuration file ('config.json' or 'custom_config.json') not found in {pretrained_path}."
             )
 
-        with open(config_path, "r") as f:
-            custom_config = json.load(f)
+        with open(actual_config_path, "r") as f:
+            loaded_json_config = json.load(f)
 
-        # Update kwargs with loaded config, prioritizing explicit kwargs passed to function
-        config_kwargs = {k: v for k, v in custom_config.items() if k not in kwargs}
-        kwargs.update(config_kwargs)
+        # --- Extract TextProbNet initialization arguments ---
+        textprobnet_init_params = {}
 
-        # Ensure essential args are present (e.g., model_name needs to be in kwargs now)
-        if "model_name" not in kwargs:
+        if "custom_model_config" in loaded_json_config and isinstance(loaded_json_config["custom_model_config"], dict):
+            # This is the format from the merge script
+            is_merged_config_format = True
+            print("Detected merged model configuration format (nested 'custom_model_config').")
+            custom_params = loaded_json_config["custom_model_config"]
+            textprobnet_init_params["model_name"] = custom_params.get("base_model_name") # Key used by merge script
+            textprobnet_init_params["num_pooling_heads"] = custom_params.get("num_pooling_heads")
+            textprobnet_init_params["dropout_rate"] = custom_params.get("dropout_rate")
+            # hidden_dim is derived within __init__ from model_name's config
+        else:
+            # This is the format from TextProbNet's own save_pretrained (using custom_config.json)
+            # or if config.json doesn't have the nested structure.
+            print("Assuming direct TextProbNet save format or flat configuration.")
+            textprobnet_init_params["model_name"] = loaded_json_config.get("model_name")
+            textprobnet_init_params["num_pooling_heads"] = loaded_json_config.get("num_pooling_heads")
+            textprobnet_init_params["dropout_rate"] = loaded_json_config.get("dropout_rate")
+            # textprobnet_init_params["hidden_dim"] = loaded_json_config.get("hidden_dim")
+
+
+        # --- Validate essential arguments ---
+        if not textprobnet_init_params.get("model_name"):
             raise ValueError(
-                "model_name must be present in the saved custom_config.json or passed explicitly to from_pretrained."
+                "'model_name' (or 'base_model_name' in custom_model_config) is missing from the configuration. "
+                "This is required to initialize the base transformer."
             )
-        if "num_pooling_heads" not in kwargs:
+        if textprobnet_init_params.get("num_pooling_heads") is None:
             warnings.warn(
-                "num_pooling_heads not found in config or kwargs, using default value (8)."
+                "'num_pooling_heads' not found in config, using default value (8)."
             )
-            kwargs.setdefault("num_pooling_heads", 8)  # Set default if missing
+            textprobnet_init_params["num_pooling_heads"] = 8  # Default
+        if textprobnet_init_params.get("dropout_rate") is None:
+            warnings.warn(
+                "'dropout_rate' not found in config, using default value (0.1)."
+            )
+            textprobnet_init_params["dropout_rate"] = 0.1 # Default
 
-        # Instantiate the model using loaded config and provided args/kwargs
-        # model_args (like potential config overrides) should be handled appropriately if used
-        model = cls(*model_args, **kwargs)
+        # Override config params with any explicitly passed kwargs
+        final_init_kwargs = {**textprobnet_init_params, **kwargs}
 
-        # Load state dict
+        # Select only the arguments relevant for TextProbNet's __init__
+        constructor_args_keys = ["model_name", "dropout_rate", "num_pooling_heads", "attn_implementation", "gradient_checkpointing"]
+        actual_constructor_args = {
+            key: final_init_kwargs[key] for key in constructor_args_keys if key in final_init_kwargs
+        }
+
+        # Instantiate the model
+        print(f"Instantiating TextProbNet with: {actual_constructor_args}")
+        model = cls(*model_args, **actual_constructor_args)
+
+        # --- Load state dict ---
         state_dict_path = os.path.join(pretrained_path, "pytorch_model.bin")
         if not os.path.exists(state_dict_path):
             raise FileNotFoundError(
-                f"Model state dict file not found at {state_dict_path}. Cannot load model weights."
+                f"Model state dict file ('pytorch_model.bin') not found at {state_dict_path}."
             )
 
+        print(f"Loading state_dict from {state_dict_path}")
         state_dict = torch.load(
             state_dict_path, map_location=torch.device("cpu")
-        )  # Ensure map_location='cpu'
+        )
+        
         try:
-            missing_keys, unexpected_keys = model.load_state_dict(
-                state_dict, strict=False
-            )
-            # Filter out known benign missing keys if any (e.g., from base model if only saving head)
-            # Example: keys_to_ignore = {'bert.pooler.dense.weight', 'bert.pooler.dense.bias'}
-            # missing_keys = [k for k in missing_keys if k not in keys_to_ignore]
-            if missing_keys:
-                print("Warning: Missing keys during state_dict loading:", missing_keys)
-            if unexpected_keys:
-                print(
-                    "Warning: Unexpected keys during state_dict loading:",
-                    unexpected_keys,
-                )
-        except Exception as e:
-            print(f"Error loading state_dict: {e}")
-            raise e  # Re-raise
+            # For a fully merged and correctly saved model, strict=True is preferred.
+            missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=True)
+            if missing_keys: # Should be empty
+                print(f"Warning: Missing keys when loading state_dict (strict=True): {missing_keys}")
+            if unexpected_keys: # Should be empty
+                print(f"Warning: Unexpected keys when loading state_dict (strict=True): {unexpected_keys}")
+        except RuntimeError as e:
+            print(f"Error loading state_dict with strict=True: {e}")
+            print("This might indicate a mismatch between the model definition and the saved weights, or an incompletely merged model.")
+            print("Attempting to load with strict=False as a fallback for further diagnosis...")
+            try:
+                missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=False)
+                print(f"Loading with strict=False - Missing keys: {missing_keys if missing_keys else 'None'}")
+                print(f"Loading with strict=False - Unexpected keys: {unexpected_keys if unexpected_keys else 'None'}")
+                if not missing_keys and not unexpected_keys:
+                     print("State dict loaded successfully with strict=False and no discrepancies.")
+                else:
+                     print("State dict loaded with strict=False, but there were discrepancies. Review carefully.")
 
-        print("Model loaded successfully.")
+            except Exception as e_fallback:
+                print(f"Error loading state_dict even with strict=False: {e_fallback}")
+                raise e_fallback # Re-raise the error from the strict=False attempt
+
+        print("TextProbNet model loaded successfully.")
         return model
 
 
