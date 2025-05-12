@@ -1,6 +1,9 @@
 # train.py for model 3 - Revised for LoRA Fine-tuning
-
+# Use validation in diff func to avoid peak memory usage
+# Still running able with FP32 and SDPA attention.
+# SDPA is a bit slow
 import torch
+torch.set_float32_matmul_precision('high')
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
 
@@ -37,6 +40,45 @@ from loss import SentenceImportanceLoss
 # --- Use original model definition which contains the transformer ---
 from model3 import TextProbNet # Using the version with AttentionPooling head
 
+
+def validate_model(model, val_dataloader, loss_criterion, device):
+    """Function to validate the model."""
+    model.eval()  # Set model to evaluation mode
+    total_val_loss = 0.0
+    val_progress_bar = tqdm(val_dataloader, desc="Validation", leave=True)
+
+    with torch.no_grad():
+        for batch in val_progress_bar:
+            try:
+                input_ids = batch["input_ids"].to(device, non_blocking=True)
+                attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+                origin_ids = batch["origin_ids"]
+                context_indices = batch["context_indices"]
+                labels_map = batch["labels_map"]
+
+                probabilities, _ = model(input_ids=input_ids, attention_mask=attention_mask)
+                loss = loss_criterion(
+                    model_outputs=probabilities,
+                    origin_ids=origin_ids,
+                    context_indices=context_indices,
+                    labels_map=labels_map,
+                )
+
+                if isinstance(loss, torch.Tensor):
+                    total_val_loss += loss.item()
+                    val_progress_bar.set_postfix({"val_loss": f"{loss.item():.4f}"})
+                else:
+                    val_progress_bar.set_postfix({"val_loss": "N/A"})
+
+            except Exception as e:
+                print(f"\nError during validation forward/loss pass: {e}")
+                val_progress_bar.set_postfix({"val_loss": "Error"})
+            finally:
+                del input_ids, attention_mask, probabilities, loss, batch  # Cleanup batch tensors
+
+    avg_val_loss = total_val_loss / len(val_dataloader) if len(val_dataloader) > 0 else 0.0
+    print(f"Average Validation Loss: {avg_val_loss:.4f}")
+    return avg_val_loss
 
 def train(args):
     """Main training function"""
@@ -152,7 +194,6 @@ def train(args):
         print("PEFT LoRA wrapper applied.")
         model.bert.print_trainable_parameters() # Show what's trainable (should be LoRA + maybe head)
 
-
         # --- Optional: Freeze base model parameters (already mostly done by get_peft_model) ---
         # Ensure only LoRA and potentially the custom head are trainable
         # PEFT's get_peft_model usually handles freezing the base model correctly.
@@ -183,7 +224,6 @@ def train(args):
         print(f"Total params: {total_params}")
         print(f"Trainable params: {trainable_params} ({100 * trainable_params / total_params:.2f}%)")
 
-
     except Exception as e:
         print(f"Error loading model or applying PEFT: {e}")
         import traceback
@@ -192,7 +232,6 @@ def train(args):
 
     model.to(device)
     print(f"Model (with LoRA) loaded to {device}.")
-
 
     # --- Loss Function ---
     # No changes needed here unless loss depends on specific model outputs changed by LoRA
@@ -213,7 +252,6 @@ def train(args):
     ]
     optimizer = AdamW(optimizer_grouped_parameters, lr=args.lr, eps=args.adam_epsilon)
     print("Optimizer created for trainable parameters (LoRA + Head).")
-
 
     num_update_steps_per_epoch = max(1, len(train_dataloader) // args.gradient_accumulation_steps)
     total_steps = num_update_steps_per_epoch * args.num_epochs
@@ -327,40 +365,7 @@ def train(args):
 
         # --- Validation Loop ---
         if val_dataloader:
-            model.eval() # Set model to evaluation mode
-            total_val_loss = 0.0
-            val_progress_bar = tqdm(val_dataloader, desc=f"Epoch {epoch+1} Validation", leave=True)
-            with torch.no_grad():
-                for batch in val_progress_bar:
-                    try:
-                        input_ids = batch["input_ids"].to(device, non_blocking=True)
-                        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
-                        origin_ids = batch["origin_ids"]
-                        context_indices = batch["context_indices"]
-                        labels_map = batch["labels_map"]
-
-                        probabilities, _ = model(input_ids=input_ids, attention_mask=attention_mask)
-                        loss = loss_criterion(
-                            model_outputs=probabilities,
-                            origin_ids=origin_ids,
-                            context_indices=context_indices,
-                            labels_map=labels_map,
-                        )
-
-                        if isinstance(loss, torch.Tensor):
-                            total_val_loss += loss.item()
-                            val_progress_bar.set_postfix({"val_loss": f"{loss.item():.4f}"})
-                        else:
-                             val_progress_bar.set_postfix({"val_loss": "N/A"})
-
-                    except Exception as e:
-                        print(f"\nError during validation forward/loss pass: {e}")
-                        val_progress_bar.set_postfix({"val_loss": "Error"})
-                    finally:
-                        del input_ids, attention_mask, probabilities, loss, batch # Cleanup batch tensors
-
-            avg_val_loss = total_val_loss / len(val_dataloader) if len(val_dataloader) > 0 else 0.0
-            print(f"Epoch {epoch+1} Average Validation Loss: {avg_val_loss:.4f}")
+            avg_val_loss = validate_model(model, val_dataloader, loss_criterion, device)
 
         # --- Save Model Checkpoint (Adapter + Custom Head) ---
         if args.saved_models:
@@ -396,14 +401,12 @@ def train(args):
                 import traceback
                 traceback.print_exc()
 
-
         # --- End of Epoch Cleanup ---
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     print("\n--- LoRA Training finished. ---")
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train Sentence Importance Model with LoRA")
@@ -447,10 +450,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     # --- Use Provided LoRA Config ---
-    args.lora_r = 8
-    args.lora_alpha = 16
-    args.lora_dropout = 0.1
-
+    args.gradient_checkpointing = True
 
     # --- Run Training ---
     try:
