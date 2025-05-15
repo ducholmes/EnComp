@@ -2,6 +2,7 @@ import torch
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
 from torch.amp import GradScaler, autocast
+import torch.cuda as cuda
 
 from transformers import (
     AutoTokenizer,
@@ -232,6 +233,7 @@ def train(args):
     for epoch in range(args.num_epochs):
         model.train()
         total_train_loss = 0.0
+        peak_vram_gb = 0
         progress_bar = tqdm(
             enumerate(train_dataloader),
             total=len(train_dataloader),
@@ -272,6 +274,8 @@ def train(args):
                 continue
 
             scaler.scale(loss).backward()
+            current_vram_gb = cuda.memory_reserved() / 1024**3
+            peak_vram_gb = max(peak_vram_gb, current_vram_gb)
 
             if (step + 1) % args.gradient_accumulation_steps == 0 or (step + 1) == len(train_dataloader):
                 scaler.unscale_(optimizer)
@@ -307,6 +311,8 @@ def train(args):
         avg_train_loss = total_train_loss / len(train_dataloader) if len(train_dataloader) > 0 else 0.0
         print(f"\nEpoch {epoch+1} Average Training Loss: {avg_train_loss:.4f}")
         print(f"Epoch {epoch+1} Ending LR: {scheduler.get_last_lr()[0]:.2e}")
+        
+        print(f"Epoch {epoch+1} Peak VRAM Usage: {peak_vram_gb:.2f}GB")
 
         if val_dataloader:
             avg_val_loss = validate_model(model, val_dataloader, loss_criterion, device)
@@ -350,7 +356,7 @@ if __name__ == "__main__":
     parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["none", "sdpa", "flash_attention_2"])
     parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
     parser.add_argument("--num_epochs", type=int, default=3, help="Number of training epochs.")
-    parser.add_argument("--per_device_batch_size", type=int, default=1, help="Batch size per GPU (micro-batch).")
+    parser.add_argument("--per_device_batch_size", type=int, default=2, help="Batch size per GPU (micro-batch).")
     parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-8, help="AdamW epsilon.")
     parser.add_argument("--warmup_steps", type=int, default=100, help="Linear warmup steps.")
