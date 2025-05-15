@@ -4,7 +4,7 @@ from transformers import AutoTokenizer
 import json
 from typing import Dict, Any, List
 import numpy as np
-import os
+import os, sys
 import argparse
 from sklearn.metrics import (
     accuracy_score,
@@ -15,6 +15,7 @@ from sklearn.metrics import (
 )
 from concurrent.futures import ProcessPoolExecutor
 import torch.multiprocessing as mp
+torch.set_float32_matmul_precision('high')
 
 from infer_m3 import run_inference # Import the updated run_inference
 from tqdm import tqdm
@@ -38,7 +39,7 @@ def evaluate_subset(
     model.eval()
 
     # Process data in batches
-    for i in tqdm(range(0, len(test_data), batch_size), desc=f"Processing on {device} in batches", unit="batch", leave=False):
+    for i in tqdm(range(0, len(test_data), batch_size), desc=f"Processing on {device} in batches", unit="batch", leave=True, dynamic_ncols=True, file=sys.stdout):
         batch_data = test_data[i : i + batch_size]
 
         # Call the batched run_inference function
@@ -89,7 +90,7 @@ def evaluate_subset_with_loading(
     model.eval()
 
     # Process data in batches
-    for i in tqdm(range(0, len(test_data), batch_size), desc=f"Processing on {device} in batches", unit="batch", leave=False):
+    for i in tqdm(range(0, len(test_data), batch_size), desc=f"Processing on {device} in batches", unit="batch", leave=True, dynamic_ncols=True, file=sys.stdout):
         batch_data = test_data[i : i + batch_size]
 
         # Call the batched run_inference function
