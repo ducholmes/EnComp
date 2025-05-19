@@ -17,7 +17,7 @@ from sklearn.metrics import (
 # Import your inference function
 from infer import run_inference
 from tqdm import tqdm
-from model2 import TextProbNet  # Import your model class
+from model import TextProbNet  # Import your model class
 
 
 def evaluate_model(

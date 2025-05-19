@@ -8,7 +8,7 @@ import numpy as np  # For percentile calculation
 import os
 import argparse
 
-from model2 import TextProbNet  # Or your simplified model class
+from model import TextProbNet  # Or your simplified model class
 
 
 def run_inference(
