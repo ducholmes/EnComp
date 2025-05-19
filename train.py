@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer
-from model import TextProbNet
+from old.model import TextProbNet
 
 
 def detect_sent_bound(input_ids, tokenizer):
