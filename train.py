@@ -1,9 +1,10 @@
 # train.py
 
+import sys
 import torch
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
-# Removed: from torch.cuda.amp import GradScaler - Not needed for FP32
+
 from transformers import (
     AutoTokenizer,
     get_linear_schedule_with_warmup,
@@ -15,14 +16,12 @@ from tqdm.auto import tqdm
 import os
 import gc
 
-# Set environment variables
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
 # Keep this VRAM config, it's generally useful
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 # --- Import custom modules ---
-from data_load import SentImpSet, collate_fn_sent_imp # Ensure these are updated if needed
-from loss import SentenceImportanceLoss              # Ensure this doesn't need sentence_boundaries anymore
+from data_load_capped import SentImpSet, collate_fn_sent_imp # Ensure these are updated if needed
+from loss_capped_f import SentenceImportanceLoss              # Ensure this doesn't need sentence_boundaries anymore
 from model import TextProbNet                       # Using the version with AttentionPooling head
 
 
@@ -33,20 +32,13 @@ def train(args):
     if torch.cuda.is_available():
         device = torch.device("cuda")
         print(f"Using GPU: {torch.cuda.get_device_name(0)}")
-        # Removed: BF16 support check and precision override
     else:
         device = torch.device("cpu")
         print("Using CPU")
-        # Removed: Precision override warning for CPU
 
-    # --- Set PyTorch dtype for FP32 ---
-    # Force FP32
-    pt_dtype = torch.float32
-    print(f"Using precision: fp32 (PyTorch dtype: {pt_dtype})")
-
-    # --- Initialize GradScaler for FP16 ---
-    # Removed: GradScaler initialization - Not needed for FP32
-    # scaler = GradScaler(enabled=(args.precision == "fp16")) # REMOVED
+    # --- Set PyTorch dtype for BF16 ---
+    pt_dtype = torch.bfloat16  # Hardcoded to bfloat16
+    print(f"Using precision: bfloat16 (PyTorch dtype: {pt_dtype})")
 
     # --- Tokenizer ---
     print(f"Loading tokenizer: {args.model_name}")
@@ -126,8 +118,8 @@ def train(args):
         print(f"Error loading model '{args.model_name}': {e}")
         return
 
-    model.to(device)
-    print(f"Model loaded to {device}.")
+    model.to(device, dtype=pt_dtype)  # Explicitly set model dtype
+    print(f"Model loaded to {device} with dtype {pt_dtype}.")
 
     # --- Loss Function ---
     # Ensure SentenceImportanceLoss doesn't require sentence_boundaries if they are removed
@@ -156,12 +148,12 @@ def train(args):
     print(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
     print(f"  Effective Batch Size = {args.per_device_batch_size * args.gradient_accumulation_steps}")
     print(f"  Total Optimization Steps = {total_steps}")
-    print(f"  Precision = fp32") # Hardcoded
     print(f"  Gradient Checkpointing = {args.gradient_checkpointing}")
     print(f"  Attention Implementation = {args.attn_implementation}")
     print("-" * 30)
 
     global_step = 0
+    best_val_loss = float('inf')
     for epoch in range(args.num_epochs):
         model.train()
         total_train_loss = 0.0
@@ -169,7 +161,7 @@ def train(args):
             enumerate(train_dataloader),
             total=len(train_dataloader),
             desc=f"Epoch {epoch+1}/{args.num_epochs} Training",
-            leave=True # Keep the bar after completion for the epoch
+            leave=False, dynamic_ncols=True, file=sys.stdout
         )
 
         for step, batch in progress_bar:
@@ -186,12 +178,6 @@ def train(args):
                 print(f"\nError moving batch {step} data to device: {e}")
                 continue # Skip batch
 
-            # --- Mixed Precision Context ---
-            # Removed: torch.amp.autocast context manager
-            # with torch.amp.autocast(device_type=device.type, dtype=pt_dtype, enabled=(args.precision != "fp32")): # REMOVED
-
-            # Model forward pass (now runs in FP32 by default)
-            # sentence_boundaries removed from call
             try:
                 probabilities, _ = model(
                     input_ids=input_ids,
@@ -224,8 +210,6 @@ def train(args):
                  # Depending on the loss function, you might need to handle non-tensor returns differently
                  continue
 
-            # Backpropagation without GradScaler
-            # scaler.scale(loss).backward() # REMOVED
             loss.backward()
 
             # --- Optimizer Step ---
@@ -238,8 +222,6 @@ def train(args):
                 # Optimizer step (without scaler)
                 # scaler.step(optimizer) # REMOVED
                 optimizer.step()
-
-                # Removed: scaler.update() - Not needed for FP32
 
                 # Update learning rate (remains the same)
                 scheduler.step()
@@ -283,97 +265,127 @@ def train(args):
 
         # --- Validation Loop ---
         if val_dataloader:
-            model.eval()
-            total_val_loss = 0.0
-            val_progress_bar = tqdm(val_dataloader, desc=f"Epoch {epoch+1} Validation", leave=True)
-            with torch.no_grad(): # No gradients needed
-                for batch in val_progress_bar:
-                    input_ids = batch["input_ids"].to(device, non_blocking=True)
-                    attention_mask = batch["attention_mask"].to(device, non_blocking=True)
-                    origin_ids = batch["origin_ids"]
-                    context_indices = batch["context_indices"]
-                    labels_map = batch["labels_map"]
+            # Clear any residual memory before validation
+            torch.cuda.empty_cache()
+            
+            # Run validation
+            avg_val_loss = validate_epoch(
+                model=model,
+                val_dataloader=val_dataloader,
+                loss_criterion=loss_criterion,
+                device=device,
+                pt_dtype=pt_dtype
+            )
+            
+            print(f"\nEpoch {epoch+1} Validation Loss: {avg_val_loss:.4f}")
 
-                    # Removed: Autocast context for validation
-                    # with torch.amp.autocast(device.type, dtype=pt_dtype, enabled=(args.precision != "fp32")): # REMOVED
-                    try:
-                        probabilities, _ = model(
-                            input_ids=input_ids,
-                            attention_mask=attention_mask
-                        )
-                        # Calculate loss (now runs in FP32)
-                        loss = loss_criterion(
-                            model_outputs=probabilities,
-                            origin_ids=origin_ids,
-                            context_indices=context_indices,
-                            labels_map=labels_map,
-                        )
-
-                        if isinstance(loss, torch.Tensor):
-                            total_val_loss += loss.item()
-                            val_progress_bar.set_postfix({"val_loss": f"{loss.item():.4f}"})
-                        else:
-                             val_progress_bar.set_postfix({"val_loss": "N/A"})
-
-                    except Exception as e:
-                         print(f"\nError during validation forward/loss pass: {e}")
-                         val_progress_bar.set_postfix({"val_loss": "Error"})
-                    finally:
-                         # Cleanup validation batch tensors
-                         del input_ids, attention_mask, probabilities, loss, batch
-
-
-            avg_val_loss = total_val_loss / len(val_dataloader) if len(val_dataloader) > 0 else 0.0
-            print(f"Epoch {epoch+1} Average Validation Loss: {avg_val_loss:.4f}")
-
-        # --- Save Model Checkpoint ---
-        if args.saved_models:
-            output_path = os.path.join(args.saved_models, f"epoch_{epoch+1}")
-            os.makedirs(output_path, exist_ok=True)
-            try:
-                model.save_pretrained(output_path) # Use the method added to TextProbNet
-                tokenizer.save_pretrained(output_path)
-                # Save training args
-                # Filter out non-serializable args if any, though typically argparse args are fine
-                serializable_args = {k: v for k, v in vars(args).items()}
-                torch.save(serializable_args, os.path.join(output_path, "training_args.bin"))
-                print(f"Model checkpoint saved to {output_path}")
-            except Exception as e:
-                print(f"Error saving checkpoint for epoch {epoch+1}: {e}")
+            # Save if better than best
+            if args.saved_models and avg_val_loss < best_val_loss:
+                output_path = os.path.join(args.saved_models, f"epoch_{epoch+1}")
+                if save_best_model(model, tokenizer, args, output_path, avg_val_loss):
+                    best_val_loss = avg_val_loss
 
         # --- End of Epoch Cleanup ---
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        torch.cuda.empty_cache()
 
-    print("\n--- Training finished. ---")
+    print("\n--- Training finished ---")
+    print(f"Best validation loss: {best_val_loss:.4f}")
+
+
+def validate_epoch(model, val_dataloader, loss_criterion, device, pt_dtype):
+    """Separate validation function to handle memory more efficiently"""
+    model.eval()
+    total_val_loss = 0.0
+    num_batches = len(val_dataloader)
+    
+    val_progress_bar = tqdm(val_dataloader, desc="Validation", leave=False, dynamic_ncols=True, file=sys.stdout
+    
+    with torch.no_grad():
+        for batch in val_progress_bar:
+            # Move only necessary tensors to GPU
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+            
+            # Keep these on CPU until needed
+            origin_ids = batch["origin_ids"]
+            context_indices = batch["context_indices"]
+            labels_map = batch["labels_map"]
+
+            try:
+                # Forward pass with autocast
+                with torch.autocast(device_type=device.type, dtype=pt_dtype):
+                    probabilities, _ = model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask
+                    )
+                    
+                    loss = loss_criterion(
+                        model_outputs=probabilities,
+                        origin_ids=origin_ids,
+                        context_indices=context_indices,
+                        labels_map=labels_map,
+                    )
+
+                if isinstance(loss, torch.Tensor):
+                    batch_loss = loss.item()
+                    total_val_loss += batch_loss
+                    val_progress_bar.set_postfix({"val_loss": f"{batch_loss:.4f}"})
+                
+            except Exception as e:
+                print(f"\nError during validation: {e}")
+                continue
+                
+            finally:
+                # Explicit cleanup
+                del input_ids, attention_mask, probabilities
+                if 'loss' in locals():
+                    del loss
+                torch.cuda.empty_cache()
+
+    avg_val_loss = total_val_loss / num_batches if num_batches > 0 else float('inf')
+    return avg_val_loss
+
+def save_best_model(model, tokenizer, args, output_path, val_loss):
+    """Separate function to handle model saving"""
+    try:
+        os.makedirs(output_path, exist_ok=True)
+        model.save_pretrained(output_path)
+        tokenizer.save_pretrained(output_path)
+        
+        # Save training args
+        serializable_args = {k: v for k, v in vars(args).items()}
+        torch.save(serializable_args, os.path.join(output_path, "training_args.bin"))
+        
+        print(f"New best model saved with validation loss: {val_loss:.4f}")
+        return True
+    except Exception as e:
+        print(f"Error saving model: {e}")
+        return False
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train Sentence Importance Model (FP32 Only)")
+    parser = argparse.ArgumentParser(description="Train Sentence Importance Model")
 
     # --- Data Args ---
     parser.add_argument("data_path", type=str, help="Path to the JSON data file.")
     parser.add_argument("--saved_models", type=str, default=None, help="Directory to save model checkpoints. If None, checkpoints are not saved.")
-    parser.add_argument("--max_seq_length", type=int, default=1600, help="Maximum sequence length for tokenizer.")
+    parser.add_argument("--max_seq_length", type=int, default=1930, help="Maximum sequence length for tokenizer.")
 
     # --- Model Args ---
     parser.add_argument("--model_name", type=str, default="answerdotai/ModernBERT-large", help="Base HuggingFace model name or path.")
     parser.add_argument("--dropout_rate", type=float, default=0.1, help="Dropout rate for the model's classification head.") # Adjusted default based on new head
 
-    # --- VRAM/Speed Optimization Args ---
-    # Removed: --precision argument
-    # parser.add_argument("--precision", type=str, default="bf16", choices=["fp32", "fp16", "bf16"], help="Training precision (bf16 requires Ampere+ GPU, fp16 uses GradScaler).") # REMOVED
-    parser.add_argument("--gradient_checkpointing", action='store_true', help="Enable gradient checkpointing in the base model.")
-    parser.add_argument("--attn_implementation", type=str, default="sdpa", choices=["none", "sdpa", "flash_attention_2"], help="Attention implementation for base model (sdpa/flash_attention_2 require PyTorch >= 2.0). Use 'none' for default.")
+    parser.add_argument("--gradient_checkpointing", default=True, help="Enable gradient checkpointing in the base model.")
+    parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["none", "sdpa", "flash_attention_2"], help="Attention implementation for base model (sdpa/flash_attention_2 require PyTorch >= 2.0). Use 'none' for default.")
     parser.add_argument("--gradient_accumulation_steps", type=int, default=6, help="Number of steps to accumulate gradients before optimizer update. Increases effective batch size.") # Default starting point
 
     # --- Standard Training Args ---
-    parser.add_argument("--num_epochs", type=int, default=3, help="Number of training epochs.")
+    parser.add_argument("--num_epochs", type=int, default=8, help="Number of training epochs.")
     parser.add_argument("--per_device_batch_size", type=int, default=1, help="Batch size *per GPU* (micro-batch size). Adjust based on memory after enabling other optimizations.")
     parser.add_argument("--lr", type=float, default=1e-5, help="Learning rate.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-8, help="AdamW epsilon.")
-    parser.add_argument("--warmup_steps", type=int, default=50, help="Number of linear warmup steps for the scheduler.") # Adjusted default
+    parser.add_argument("--warmup_steps", type=int, default=100, help="Number of linear warmup steps for the scheduler.") # Adjusted default
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Maximum gradient norm for clipping.")
     parser.add_argument("--num_workers", type=int, default=6, help="Number of subprocesses for data loading. Adjust based on your CPU.") # Adjusted default
 

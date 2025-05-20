@@ -7,7 +7,7 @@ import json
 import random # Added for sampling
 
 # Define the maximum number of sentences to process for removal per example
-MAX_SENTS_FOR_REMOVAL = 25
+MAX_SENTS_FOR_REMOVAL = 32
 
 class SentImpSet(Dataset):
     """

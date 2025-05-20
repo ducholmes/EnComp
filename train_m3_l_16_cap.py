@@ -230,6 +230,8 @@ def train(args):
     print("-" * 30)
 
     global_step = 0
+    best_val_loss = float("inf")
+    
     for epoch in range(args.num_epochs):
         model.train()
         total_train_loss = 0.0
@@ -314,26 +316,30 @@ def train(args):
         
         print(f"Epoch {epoch+1} Peak VRAM Usage: {peak_vram_gb:.2f}GB")
 
+        # If validation data exists, run validation and save only if validation loss improves
         if val_dataloader:
             avg_val_loss = validate_model(model, val_dataloader, loss_criterion, device)
-
-        if args.saved_models:
-            output_path = os.path.join(args.saved_models, f"epoch_{epoch+1}")
-            os.makedirs(output_path, exist_ok=True)
-            print(f"Saving full model checkpoint to {output_path}")
-            try:
-                # Merge LoRA weights into the base model
-                model.merge_lora_weights()
-                # Save the full model
-                model.save_pretrained(output_path)
-                tokenizer.save_pretrained(output_path)
-                serializable_args = {k: v for k, v in vars(args).items()}
-                torch.save(serializable_args, os.path.join(output_path, "training_args.bin"))
-                print(f"  - Full model, tokenizer, and training args saved to {output_path}")
-            except Exception as e:
-                print(f"Error saving checkpoint for epoch {epoch+1}: {e}")
-                import traceback
-                traceback.print_exc()
+            if avg_val_loss < best_val_loss:
+                best_val_loss = avg_val_loss
+                if args.saved_models:
+                    output_path = os.path.join(args.saved_models, f"epoch_{epoch+1}")
+                    os.makedirs(output_path, exist_ok=True)
+                    print(f"Validation improved (avg_val_loss: {avg_val_loss:.4f}). Saving model checkpoint to {output_path}")
+                    try:
+                        # Merge LoRA weights into the base model
+                        model.merge_lora_weights()
+                        # Save the full model
+                        model.save_pretrained(output_path)
+                        tokenizer.save_pretrained(output_path)
+                        serializable_args = {k: v for k, v in vars(args).items()}
+                        torch.save(serializable_args, os.path.join(output_path, "training_args.bin"))
+                        print(f"  - Full model, tokenizer, and training args saved to {output_path}")
+                    except Exception as e:
+                        print(f"Error saving checkpoint for epoch {epoch+1}: {e}")
+                        import traceback
+                        traceback.print_exc()
+            else:
+                print(f"Validation loss did not improve (avg_val_loss: {avg_val_loss:.4f}). Model not saved.")
 
         gc.collect()
         if torch.cuda.is_available():

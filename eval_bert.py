@@ -13,11 +13,9 @@ from sklearn.metrics import (
     f1_score,
     confusion_matrix,
 )
-
-# Import your inference function
-from infer import run_inference
 from tqdm import tqdm
 from model import TextProbNet  # Import your model class
+from infer import run_inference  # Import your inference function
 
 
 def evaluate_model(
@@ -29,6 +27,7 @@ def evaluate_model(
     delta_percentile_threshold: float = 90.0,
     min_positive_delta: float = 0.0,
     output_predictions_path: str = None,
+    batch_size: int = 8,
 ) -> Dict[str, float]:
     """
     Evaluate the model on the test data and compute metrics.
@@ -42,6 +41,7 @@ def evaluate_model(
         delta_percentile_threshold: Percentile threshold for delta scores
         min_positive_delta: Minimum positive delta required
         output_predictions_path: Path to save predictions (optional)
+        batch_size: Number of contexts to process in a single forward pass
 
     Returns:
         Dictionary containing evaluation metrics
@@ -50,29 +50,33 @@ def evaluate_model(
     all_predicted_labels = []
     processed_examples = []
 
-    # Process each example in the test set with a progress bar
-    for i, example in enumerate(tqdm(test_data, desc="Processing examples", unit="example")):
+    # Use tqdm for progress bar
+    num_batches = (len(test_data) + batch_size - 1) // batch_size
+    for batch_start in tqdm(range(0, len(test_data), batch_size), total=num_batches, desc="Evaluating"):
+        batch_end = min(batch_start + batch_size, len(test_data))
+        batch_data = test_data[batch_start:batch_end]
 
-        # Run inference on the example
-        result = run_inference(
-            data_example=example,
+        # Run inference on the batch
+        batch_results = run_inference(
+            data_examples=batch_data,
             model=model,
             tokenizer=tokenizer,
             device=device,
             max_length=max_length,
             delta_percentile_threshold=delta_percentile_threshold,
             min_positive_delta=min_positive_delta,
+            batch_size=batch_size,
         )
 
-        processed_examples.append(result)
+        processed_examples.extend(batch_results)
 
         # Extract true and predicted labels for evaluation
-        for sentence in result["sentences"]:
-            true_label = 1 if sentence["label"] == "yes" else 0
-            pred_label = 1 if sentence["predicted"] == "yes" else 0
-
-            all_true_labels.append(true_label)
-            all_predicted_labels.append(pred_label)
+        for result in batch_results:
+            for sentence in result["sentences"]:
+                true_label = 1 if sentence["label"] == "yes" else 0
+                pred_label = 1 if sentence["predicted"] == "yes" else 0
+                all_true_labels.append(true_label)
+                all_predicted_labels.append(pred_label)
 
     # Save predictions if output path is provided
     if output_predictions_path:
@@ -126,6 +130,7 @@ def main():
     parser.add_argument("--min_delta", type=float, default=0.01)
     parser.add_argument("--max_length", type=int, default=1600)
     parser.add_argument("--split", type=float, default=0.9)
+    parser.add_argument("--batch_size", type=int, default=4, help="Batch size for inference")
 
     args = parser.parse_args()
 
@@ -140,7 +145,7 @@ def main():
     print(f"Loading model from: {args.model_path}")
     try:
         tokenizer = AutoTokenizer.from_pretrained(args.model_path)
-        model = TextProbNet()  # Initialize your model
+        model = TextProbNet()
         model.load_state_dict(
             torch.load(
                 os.path.join(args.model_path, "pytorch_model.bin"), map_location=device
@@ -187,6 +192,7 @@ def main():
         delta_percentile_threshold=args.percentile_threshold,
         min_positive_delta=args.min_delta,
         output_predictions_path=output_predictions_path,
+        batch_size=args.batch_size,
     )
 
     # Save metrics
