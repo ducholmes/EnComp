@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+from torch.amp import autocast
 from transformers import AutoTokenizer
 import json
 from typing import Dict, Any, List
@@ -15,7 +16,7 @@ from sklearn.metrics import (
 )
 from concurrent.futures import ProcessPoolExecutor
 import torch.multiprocessing as mp
-torch.set_float32_matmul_precision('high')
+# torch.set_float32_matmul_precision('high')
 
 from infer_m3 import run_inference # Import the updated run_inference
 from tqdm import tqdm
@@ -35,7 +36,7 @@ def evaluate_subset(
     Evaluate a subset of the test data on a specified device using batch processing.
     """
     processed_examples = []
-    model.to(device) # Ensure model is on the correct device
+    model.to(device, dtype=torch.bfloat16) # Ensure model is on the correct device
     model.eval()
 
     # Process data in batches
@@ -43,15 +44,16 @@ def evaluate_subset(
         batch_data = test_data[i : i + batch_size]
 
         # Call the batched run_inference function
-        batch_results = run_inference(
-            data_examples=batch_data, # Pass the batch
-            model=model,
-            tokenizer=tokenizer,
-            device=device,
-            max_length=max_length,
-            delta_percentile_threshold=delta_percentile_threshold,
-            min_positive_delta=min_positive_delta,
-        )
+        with autocast(device_type='cuda', dtype=torch.bfloat16):
+            batch_results = run_inference(
+                data_examples=batch_data, # Pass the batch
+                model=model,
+                tokenizer=tokenizer,
+                device=device,
+                max_length=max_length,
+                delta_percentile_threshold=delta_percentile_threshold,
+                min_positive_delta=min_positive_delta,
+            )
         processed_examples.extend(batch_results) # Extend with the list of results from the batch
 
     return processed_examples
@@ -349,11 +351,11 @@ def main():
     parser.add_argument("model_path", type=str, help="Path to the model checkpoint directory")
     parser.add_argument("data_path", type=str, help="Path to the input JSON data file")
     parser.add_argument("--output", type=str, default="./results", help="Directory to save results and predictions")
-    parser.add_argument("--p_threshold", type=float, default=75.0, help="Percentile threshold for delta scores")
+    parser.add_argument("--p_threshold", type=float, default=50.0, help="Percentile threshold for delta scores")
     parser.add_argument("--min_delta", type=float, default=0.01, help="Minimum positive delta required")
     parser.add_argument("--max_length", type=int, default=1930, help="Maximum sequence length for tokenization")
     parser.add_argument("--split", type=float, default=0.9, help="Train/test split ratio")
-    parser.add_argument("--batch_size", type=int, default=4, help="Batch size for inference") # Added batch_size argument
+    parser.add_argument("--batch_size", type=int, default=6, help="Batch size for inference") # Added batch_size argument
 
     args = parser.parse_args()
 
