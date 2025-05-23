@@ -13,7 +13,7 @@ class SentenceImportanceLoss(nn.Module):
         alpha: float = 1.0,
         beta: float = 1.0,
         gamma: float = 1.0,
-        delta: float = 1.0,  # <-- new weight param for no-critical-sentence context
+        delta: float = 0.2,  # <-- new weight param for no-critical-sentence context
         reduction: str = "mean",
     ):
         super().__init__()
@@ -100,17 +100,17 @@ class SentenceImportanceLoss(nn.Module):
             # --- Minimal modification starts here ---
             if num_crit == 0:
                 # No critical sentences scenario
-                l_no_crit_reg = torch.relu(deltas_noncrit + self.m4).sum()
+                l_no_crit_reg = torch.relu(deltas_noncrit + self.m4).mean()
                 example_loss = self.delta * l_no_crit_reg
             else:
                 # Existing logic when critical sentences are present
                 l_rank = torch.tensor(0.0, device=device, requires_grad=True)
                 if num_noncrit > 0:
                     diffs = deltas_crit.unsqueeze(1) - deltas_noncrit.unsqueeze(0)
-                    l_rank = torch.relu(self.m1 - diffs).sum()
+                    l_rank = torch.relu(self.m1 - diffs).mean()
 
-                l_crit = torch.relu(self.m2 - deltas_crit).sum() if num_crit > 0 else torch.tensor(0.0, device=device)
-                l_noncrit = torch.relu(deltas_noncrit + self.m3).sum() if num_noncrit > 0 else torch.tensor(0.0, device=device)
+                l_crit = torch.relu(self.m2 - deltas_crit).mean() if num_crit > 0 else torch.tensor(0.0, device=device)
+                l_noncrit = torch.relu(deltas_noncrit + self.m3).mean() if num_noncrit > 0 else torch.tensor(0.0, device=device)
 
                 example_loss = (
                     self.alpha * l_rank + self.beta * l_crit + self.gamma * l_noncrit
