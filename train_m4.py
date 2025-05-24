@@ -5,7 +5,6 @@ from torch.amp import GradScaler, autocast
 import torch.cuda as cuda
 
 from transformers import (
-    AutoTokenizer,
     get_linear_schedule_with_warmup,
 )
 from peft import (
@@ -27,9 +26,9 @@ from data_load_capped import (
     collate_fn_sent_imp,
 )
 from loss_capped import SentenceImportanceLoss
-from model4 import TextProbNet
+from model4 import TextProbNet, get_gemma_tokenizer
 
-def validate_model(model, val_dataloader, loss_criterion, device):
+def validate_model(model, val_dataloader, loss_criterion, device, dtype):
     model.eval()
     total_val_loss = 0.0
     val_progress_bar = tqdm(val_dataloader, desc="Validation", leave=False, dynamic_ncols=True, file=sys.stdout)
@@ -43,7 +42,8 @@ def validate_model(model, val_dataloader, loss_criterion, device):
                 context_indices = batch["context_indices"]
                 labels_map = batch["labels_map"]
 
-                with autocast(device_type='cuda'):
+                # specify dtype here
+                with autocast(device_type=device.type, dtype=dtype):
                     probabilities, _ = model(input_ids=input_ids, attention_mask=attention_mask)
                     loss = loss_criterion(
                         model_outputs=probabilities,
@@ -79,9 +79,10 @@ def train(args):
     pt_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     print(f"Using precision: {pt_dtype}")
 
+    # use the Gemma tokenizer helper so pad_token=eos_token etc.
     print(f"Loading tokenizer: {args.model_name}")
     try:
-        tokenizer = AutoTokenizer.from_pretrained(args.model_name)
+        tokenizer = get_gemma_tokenizer(args.model_name)
     except Exception as e:
         print(f"Error loading tokenizer '{args.model_name}': {e}")
         return
@@ -258,7 +259,8 @@ def train(args):
                 continue
 
             try:
-                with autocast(device_type='cuda'):
+                # now actually use pt_dtype
+                with autocast(device_type=device.type, dtype=pt_dtype):
                     probabilities, _ = model(
                         input_ids=input_ids, attention_mask=attention_mask
                     )
@@ -321,7 +323,7 @@ def train(args):
 
         # If validation data exists, run validation and save only if validation loss improves
         if val_dataloader:
-            avg_val_loss = validate_model(model, val_dataloader, loss_criterion, device)
+            avg_val_loss = validate_model(model, val_dataloader, loss_criterion, device, pt_dtype)
             if avg_val_loss < best_val_loss:
                 best_val_loss = avg_val_loss
                 if args.saved_models:
