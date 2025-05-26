@@ -26,7 +26,7 @@ from data_load_capped import (
     SentImpSet,
     collate_fn_sent_imp,
 )
-from loss_cap_f import SentenceImportanceLoss
+from loss_capped import SentenceImportanceLoss
 from model3 import TextProbNet
 
 def validate_model(model, val_dataloader, loss_criterion, device):

@@ -95,3 +95,36 @@ def detect_sent_bound(
     boundaries = [(s, e) for s, e in boundaries if e > s]
 
     return boundaries
+
+
+def count_tokens_modernbert(text: str, model_name: str = "answerdotai/ModernBERT-base") -> int:
+    """
+    Count the number of tokens in a text string using ModernBERT tokenizer.
+    
+    Args:
+        text: Input text string
+        model_name: ModernBERT model name/path
+        
+    Returns:
+        Number of tokens in the text
+    """
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    tokens = tokenizer.encode(text, add_special_tokens=True)
+    return len(tokens)
+
+
+def get_sequence_length_modernbert(text: str, model_name: str = "answerdotai/ModernBERT-base") -> Tuple[int, torch.Tensor]:
+    """
+    Get sequence length and input_ids for a text string using ModernBERT tokenizer.
+    
+    Args:
+        text: Input text string
+        model_name: ModernBERT model name/path
+        
+    Returns:
+        Tuple of (sequence_length, input_ids_tensor)
+    """
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    encoding = tokenizer(text, return_tensors="pt", add_special_tokens=True)
+    input_ids = encoding['input_ids'].squeeze(0)  # Remove batch dimension
+    return input_ids.size(0), input_ids
