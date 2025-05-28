@@ -1,6 +1,6 @@
 import torch
 import numpy as np
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Tuple
 from transformers import AutoTokenizer
 import torch.nn as nn
 
@@ -297,12 +297,21 @@ def run_inference(
             return_tensors="pt",
         )
 
-        with torch.no_grad():
-            input_ids = tokenized_inputs["input_ids"].to(device)
-            attention_mask = tokenized_inputs["attention_mask"].to(device)
+        if model.__class__.__name__ == "GemmaTextProbNet":
+            micro_bs = 16     # Gemma backbone (model4)
+        else:
+            micro_bs = 36     # Default fallback
+        input_ids_all      = tokenized_inputs["input_ids"]
+        attention_all      = tokenized_inputs["attention_mask"]
+        batched_scores_lst = [] #TODO : return to normal code when evaluate on big VRAM GPU.
 
-            output_tuple = model(input_ids=input_ids, attention_mask=attention_mask)
-            batched_scores = output_tuple[0]
+        with torch.inference_mode(), torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+            for j in range(0, input_ids_all.size(0), micro_bs):
+                ids  = input_ids_all[j : j+micro_bs].to(device)
+                mask = attention_all[j : j+micro_bs].to(device)
+                scores = model(input_ids=ids, attention_mask=mask)[0]
+                batched_scores_lst.append(scores.cpu())   # keep GPU clean
+        batched_scores = torch.cat(batched_scores_lst, dim=0)
 
         for i, score in enumerate(batched_scores.tolist()):
             example_index, context_type = batch_map[i]

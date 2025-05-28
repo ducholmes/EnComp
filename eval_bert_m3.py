@@ -334,7 +334,7 @@ def main():
     parser.add_argument("--split", type=float, default=0.9, help="Train/test split ratio")
     parser.add_argument("--batch_size", type=int, default=6, help="Batch size for inference")
     parser.add_argument("--strategy", type=str, default="percentile", choices=["percentile", "adaptive", "margin", "ensemble"], help="Inference strategy to use")
-    parser.add_argument("--adaptive_min_delta", type=float, default=0.1, help="Min delta threshold for adaptive strategy")
+    parser.add_argument("--adaptive_min_delta", type=float, default=0.15, help="Min delta threshold for adaptive strategy")
     parser.add_argument("--adaptive_gap", action="store_true", help="Enable gap detection for adaptive strategy")
     parser.add_argument("--margin_m1", type=float, default=0.5, help="m1 for margin strategy")
     parser.add_argument("--margin_m2", type=float, default=0.3, help="m2 for margin strategy")
