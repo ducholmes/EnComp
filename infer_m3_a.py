@@ -132,9 +132,10 @@ class EnsembleStrategy(InferenceStrategy):
     def __init__(self, strategies: List[InferenceStrategy] = None):
         if strategies is None:
             self.strategies = [
-                AdaptiveThresholdStrategy(min_delta_threshold=0.05, use_gap_detection=True),
-                AdaptiveThresholdStrategy(min_delta_threshold=0.1, use_gap_detection=False),
-                MarginBasedStrategy(m2=0.15),
+                AdaptiveThresholdStrategy(min_delta_threshold=0.2, use_gap_detection=True),
+                AdaptiveThresholdStrategy(min_delta_threshold=0.15, use_gap_detection=True),
+                MarginBasedStrategy(m2=0.3),
+                PercentileStrategy(percentile_threshold=50.0),
             ]
         else:
             self.strategies = strategies
