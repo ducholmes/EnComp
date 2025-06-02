@@ -22,7 +22,7 @@ import gc
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-from data_load_capped import (
+from data_load_a import (
     SentImpSet,
     collate_fn_sent_imp,
 )
@@ -67,6 +67,33 @@ def validate_model(model, val_dataloader, loss_criterion, device):
     avg_val_loss = total_val_loss / len(val_dataloader) if len(val_dataloader) > 0 else 0.0
     print(f"Average Validation Loss: {avg_val_loss:.4f}")
     return avg_val_loss
+
+def get_loss_params_for_epoch(epoch):
+    """
+    Returns loss parameters based on the current epoch (1-indexed).
+    
+    Stage 1 (epochs 1-3): m1=0.3,  m2=0.2, m3=0.06; alpha=1.5, beta=2.5, gamma=0.4, delta_weight=1.0; m4=0.25
+    Stage 2 (epochs 4-8): m1=0.4,  m2=0.3, m3=0.08; alpha=2.0, beta=3.0, gamma=0.5, delta_weight=1.2; m4=0.3
+    Stage 3 (8+):         m1=0.45, m2=0.35, m3=0.1; alpha=2.0, beta=3.0, gamma=0.5, delta_weight=1.2; m4=0.3
+    """
+    if epoch <= 3:
+        # Stage 1
+        return {
+            'm1': 0.3, 'm2': 0.2, 'm3': 0.06, 'm4': 0.25,
+            'alpha': 1.5, 'beta': 2.5, 'gamma': 0.4, 'delta_weight': 1.0
+        }
+    elif epoch <= 8:
+        # Stage 2
+        return {
+            'm1': 0.4, 'm2': 0.3, 'm3': 0.08, 'm4': 0.3,
+            'alpha': 2.0, 'beta': 3.0, 'gamma': 0.5, 'delta_weight': 1.2
+        }
+    else:
+        # Stage 3
+        return {
+            'm1': 0.45, 'm2': 0.35, 'm3': 0.1, 'm4': 0.3,
+            'alpha': 2.0, 'beta': 3.0, 'gamma': 0.5, 'delta_weight': 1.2
+        }
 
 def train(args):
     if torch.cuda.is_available():
@@ -192,13 +219,8 @@ def train(args):
     model.to(device)
     print(f"Model (with LoRA) loaded to {device}.")
 
-    loss_criterion = SentenceImportanceLoss(
-        m1=args.margin_m1, m2=args.margin_m2, m3=args.margin_m3,
-        alpha=args.alpha, beta=args.beta, gamma=args.gamma,
-        reduction="mean",
-    )
-    print("Loss function created.")
-
+    # Remove the fixed loss_criterion creation - we'll create it dynamically
+    
     optimizer_grouped_parameters = [
         {
             "params": [p for n, p in model.named_parameters() if p.requires_grad],
@@ -230,9 +252,30 @@ def train(args):
     print("-" * 30)
 
     global_step = 0
-    best_val_loss = float("inf")
+    # Track best validation loss for each stage separately
+    best_val_loss_stage1 = float("inf")
+    best_val_loss_stage2 = float("inf") 
+    best_val_loss_stage3 = float("inf")
+    current_loss_criterion = None
     
     for epoch in range(args.num_epochs):
+        # Update loss parameters based on current epoch (1-indexed)
+        loss_params = get_loss_params_for_epoch(epoch + 1)
+        current_stage = 1 if epoch + 1 <= 3 else 2 if epoch + 1 <= 8 else 3
+        
+        # Create new loss criterion if parameters changed
+        if current_loss_criterion is None or epoch == 0 or (epoch + 1) in [4, 9]:
+            current_loss_criterion = SentenceImportanceLoss(
+                m1=loss_params['m1'], m2=loss_params['m2'], m3=loss_params['m3'], m4=loss_params['m4'],
+                alpha=loss_params['alpha'], beta=loss_params['beta'], 
+                gamma=loss_params['gamma'], delta_weight=loss_params['delta_weight'],
+                reduction="mean",
+            )
+            print(f"\nEpoch {epoch+1}: Updated loss parameters:")
+            print(f"  Stage: {current_stage}")
+            print(f"  Margins: m1={loss_params['m1']}, m2={loss_params['m2']}, m3={loss_params['m3']}, m4={loss_params['m4']}")
+            print(f"  Weights: α={loss_params['alpha']}, β={loss_params['beta']}, γ={loss_params['gamma']}, δ={loss_params['delta_weight']}")
+        
         model.train()
         total_train_loss = 0.0
         peak_vram_gb = 0
@@ -259,7 +302,7 @@ def train(args):
                     probabilities, _ = model(
                         input_ids=input_ids, attention_mask=attention_mask
                     )
-                    loss = loss_criterion(
+                    loss = current_loss_criterion(
                         model_outputs=probabilities,
                         origin_ids=origin_ids,
                         context_indices=context_indices,
@@ -313,18 +356,36 @@ def train(args):
         avg_train_loss = total_train_loss / len(train_dataloader) if len(train_dataloader) > 0 else 0.0
         print(f"\nEpoch {epoch+1} Average Training Loss: {avg_train_loss:.4f}")
         print(f"Epoch {epoch+1} Ending LR: {scheduler.get_last_lr()[0]:.2e}")
-        
         print(f"Epoch {epoch+1} Peak VRAM Usage: {peak_vram_gb:.2f}GB")
 
-        # If validation data exists, run validation and save only if validation loss improves
+        # Validation and saving logic - compare within the same stage
         if val_dataloader:
-            avg_val_loss = validate_model(model, val_dataloader, loss_criterion, device)
-            if avg_val_loss < best_val_loss:
-                best_val_loss = avg_val_loss
+            avg_val_loss = validate_model(model, val_dataloader, current_loss_criterion, device)
+            
+            # Get the appropriate best loss for current stage
+            if current_stage == 1:
+                best_val_loss_current_stage = best_val_loss_stage1
+            elif current_stage == 2:
+                best_val_loss_current_stage = best_val_loss_stage2
+            else:
+                best_val_loss_current_stage = best_val_loss_stage3
+            
+            print(f"Stage {current_stage} - Current val loss: {avg_val_loss:.4f}, Best for this stage: {best_val_loss_current_stage:.4f}")
+            
+            # Only save if validation loss improves within the current stage
+            if avg_val_loss < best_val_loss_current_stage:
+                # Update the best loss for current stage
+                if current_stage == 1:
+                    best_val_loss_stage1 = avg_val_loss
+                elif current_stage == 2:
+                    best_val_loss_stage2 = avg_val_loss
+                else:
+                    best_val_loss_stage3 = avg_val_loss
+                
                 if args.saved_models:
-                    output_path = os.path.join(args.saved_models, f"epoch_{epoch+1}")
+                    output_path = os.path.join(args.saved_models, f"stage{current_stage}_epoch_{epoch+1}")
                     os.makedirs(output_path, exist_ok=True)
-                    print(f"Validation improved (avg_val_loss: {avg_val_loss:.4f}). Saving model checkpoint to {output_path}")
+                    print(f"Stage {current_stage} val improved (avg_val_loss: {avg_val_loss:.4f}). Saving model ckp to {output_path}")
                     try:
                         # Merge LoRA weights into the base model
                         model.merge_lora_weights()
@@ -332,6 +393,9 @@ def train(args):
                         model.save_pretrained(output_path)
                         tokenizer.save_pretrained(output_path)
                         serializable_args = {k: v for k, v in vars(args).items()}
+                        # Also save stage information
+                        serializable_args['training_stage'] = current_stage
+                        serializable_args['stage_best_val_loss'] = avg_val_loss
                         torch.save(serializable_args, os.path.join(output_path, "training_args.bin"))
                         print(f"  - Full model, tokenizer, and training args saved to {output_path}")
                     except Exception as e:
@@ -339,7 +403,7 @@ def train(args):
                         import traceback
                         traceback.print_exc()
             else:
-                print(f"Validation loss did not improve (avg_val_loss: {avg_val_loss:.4f}). Model not saved.")
+                print(f"Stage {current_stage} val loss did not improve (avg_val_loss: {avg_val_loss:.4f}). Model not saved.")
 
         gc.collect()
         if torch.cuda.is_available():
@@ -361,7 +425,7 @@ if __name__ == "__main__":
     parser.add_argument("--gradient_checkpointing", default=True, help="Enable gradient checkpointing in base model.")
     parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["none", "sdpa", "flash_attention_2"])
     parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
-    parser.add_argument("--num_epochs", type=int, default=20, help="Number of training epochs.")
+    parser.add_argument("--num_epochs", type=int, default=24, help="Number of training epochs.")
     parser.add_argument("--per_device_batch_size", type=int, default=1, help="Batch size per GPU (micro-batch).")
     parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-8, help="AdamW epsilon.")

@@ -143,7 +143,7 @@ def collate_fn_sent_imp(
             # Using replace with count=1 is slightly safer if sentence strings might repeat.
             # If full_context is simply "\n".join(original_sentence_texts), a more robust way would be to rejoin.
             # Assuming the original replace logic was deemed sufficient for the dataset.
-            ctx_minus_i = full_context_txt.replace(sentence_to_remove, "", 1) # Replace first occurrence
+            ctx_minus_i = full_context_txt.replace(sentence_to_remove, "")
             
             # Clean up multiple newlines that might result from removal
             ctx_minus_i = "\n".join([line for line in ctx_minus_i.splitlines() if line.strip()])

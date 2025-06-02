@@ -56,3 +56,8 @@ However, I hadn't considered enough cases until I realized that many data sample
 After that, I got suggestion to use regularization, you can check the attached loss script to understand the regularization term which is revised into the original loss. But when I used this new loss to train and the suprised result is it's very hard to make the loss go down. Morever, after long training, I did evaluation and I got only 2% F1 (huge loss, from 74%)
 
 Please consider everything carefully and suggest me next move to mitigate the problem with "None of the sentences in a given full_context has any clue (fully or partial cue or hint to support/help to answer the query)" and improve the F1.
+
+--------------------------------------------------
+Stage 1 (epochs 1-3): m1=0.3,  m2=0.2, m3=0.06; alpha=1.5, beta=2.5, gamma=0.4, delta_weight=1.0; m4 = 0.25
+Stage 2 (epochs 4-8): m1=0.4,  m2=0.3, m3=0.08; alpha=2.0, beta=3.0, gamma=0.5, delta_weight=1.2
+Stage 3 (8+):         m1=0.45, m2=0.35, m3=0.1; alpha=2.0, beta=3.0, gamma=0.5, delta_weight=1.2
