@@ -17,7 +17,7 @@ from sklearn.metrics import (
 from concurrent.futures import ProcessPoolExecutor
 import torch.multiprocessing as mp
 
-from infer_m3_a import run_inference  # Updated import for new inference module
+from infer_m3_b import run_enhanced_inference  # Updated import for the enhanced inference module
 from tqdm import tqdm
 from model3 import TextProbNet
 
@@ -27,10 +27,9 @@ def evaluate_subset(
     tokenizer: AutoTokenizer,
     device: torch.device,
     max_length: int,
-    delta_percentile_threshold: float,
-    min_positive_delta: float,
-    batch_size: int,
-    strategy: str = "percentile",
+    strategy: str = "loss_aware",
+    min_positive_delta: float = 0.0,
+    batch_size: int = 4,
     strategy_kwargs: dict = None,
 ) -> List[Dict[str, Any]]:
     """
@@ -51,14 +50,13 @@ def evaluate_subset(
     ):
         batch_data = test_data[i : i + batch_size]
         with autocast(device_type='cuda', dtype=torch.bfloat16):
-            batch_results = run_inference(
+            batch_results = run_enhanced_inference(
                 data_examples=batch_data,
                 model=model,
                 tokenizer=tokenizer,
                 device=device,
                 max_length=max_length,
                 strategy=strategy,
-                delta_percentile_threshold=delta_percentile_threshold,
                 min_positive_delta=min_positive_delta,
                 **strategy_kwargs,
             )
@@ -71,10 +69,9 @@ def evaluate_subset_with_loading(
     tokenizer: AutoTokenizer,
     device: torch.device,
     max_length: int,
-    delta_percentile_threshold: float,
-    min_positive_delta: float,
-    batch_size: int,
-    strategy: str = "percentile",
+    strategy: str = "loss_aware",
+    min_positive_delta: float = 0.0,
+    batch_size: int = 4,
     strategy_kwargs: dict = None,
 ) -> List[Dict[str, Any]]:
     """
@@ -106,14 +103,13 @@ def evaluate_subset_with_loading(
         file=sys.stdout,
     ):
         batch_data = test_data[i : i + batch_size]
-        batch_results = run_inference(
+        batch_results = run_enhanced_inference(
             data_examples=batch_data,
             model=model,
             tokenizer=tokenizer,
             device=device,
             max_length=max_length,
             strategy=strategy,
-            delta_percentile_threshold=delta_percentile_threshold,
             min_positive_delta=min_positive_delta,
             **strategy_kwargs,
         )
@@ -130,11 +126,10 @@ def evaluate_model(
     model_path: str,
     tokenizer: AutoTokenizer,
     max_length: int = 512,
-    delta_percentile_threshold: float = 90.0,
     min_positive_delta: float = 0.0,
     output_predictions_path: str = None,
     batch_size: int = 4,
-    strategy: str = "percentile",
+    strategy: str = "loss_aware",
     strategy_kwargs: dict = None,
 ) -> Dict[str, float]:
     """
@@ -164,10 +159,9 @@ def evaluate_model(
             tokenizer=tokenizer,
             device=device,
             max_length=max_length,
-            delta_percentile_threshold=delta_percentile_threshold,
+            strategy=strategy,
             min_positive_delta=min_positive_delta,
             batch_size=batch_size,
-            strategy=strategy,
             strategy_kwargs=strategy_kwargs,
         )
     else:
@@ -188,10 +182,9 @@ def evaluate_model(
                 tokenizer,
                 device1,
                 max_length,
-                delta_percentile_threshold,
+                strategy,
                 min_positive_delta,
                 batch_size,
-                strategy,
                 strategy_kwargs,
             )
             future2 = executor.submit(
@@ -201,10 +194,9 @@ def evaluate_model(
                 tokenizer,
                 device2,
                 max_length,
-                delta_percentile_threshold,
+                strategy,
                 min_positive_delta,
                 batch_size,
-                strategy,
                 strategy_kwargs,
             )
             print("Waiting for results from process pool...")
@@ -214,6 +206,7 @@ def evaluate_model(
 
         processed_examples = processed_examples_part1 + processed_examples_part2
 
+    # Metric calculation remains unchanged
     all_true_labels = []
     all_predicted_labels = []
 
@@ -243,83 +236,11 @@ def evaluate_model(
     if not all_true_labels:
         print("Warning: No labels found for metric calculation.")
         metrics = {"accuracy": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0, "error": "No labels for calculation"}
-    elif len(set(all_true_labels)) <= 1 and len(set(all_predicted_labels)) <= 1 and all_true_labels[0] == all_predicted_labels[0]:
-        metrics["accuracy"] = accuracy_score(all_true_labels, all_predicted_labels)
-        metrics["precision"] = precision_score(all_true_labels, all_predicted_labels, zero_division=0, average='binary' if len(set(all_true_labels)) > 1 else None)
-        metrics["recall"] = recall_score(all_true_labels, all_predicted_labels, zero_division=0, average='binary' if len(set(all_true_labels)) > 1 else None)
-        metrics["f1"] = f1_score(all_true_labels, all_predicted_labels, zero_division=0, average='binary' if len(set(all_true_labels)) > 1 else None)
-        if metrics["precision"] is None and all_true_labels and all_predicted_labels and all_true_labels[0] == all_predicted_labels[0]:
-            if all_true_labels[0] == 1:
-                metrics["precision"] = 1.0
-                metrics["recall"] = 1.0
-                metrics["f1"] = 1.0
-            else:
-                metrics["precision"] = 0.0
-                metrics["recall"] = 0.0
-                metrics["f1"] = 0.0
-        elif metrics["precision"] is None and all_true_labels and all_predicted_labels and all_true_labels[0] != all_predicted_labels[0]:
-            metrics["precision"] = 0.0
-            metrics["recall"] = 0.0
-            metrics["f1"] = 0.0
-        print("Warning: Metrics calculated for a scenario with limited label diversity.")
     else:
         metrics["accuracy"] = accuracy_score(all_true_labels, all_predicted_labels)
         metrics["precision"] = precision_score(all_true_labels, all_predicted_labels, zero_division=0)
         metrics["recall"] = recall_score(all_true_labels, all_predicted_labels, zero_division=0)
         metrics["f1"] = f1_score(all_true_labels, all_predicted_labels, zero_division=0)
-
-    if all_true_labels and all_predicted_labels:
-        try:
-            unique_labels = sorted(list(set(all_true_labels + all_predicted_labels)))
-            if len(unique_labels) < 2 and all_true_labels[0] == all_predicted_labels[0]:
-                if unique_labels[0] == 1:
-                    tp = len(all_true_labels)
-                    fp, tn, fn = 0, 0, 0
-                else:
-                    tn = len(all_true_labels)
-                    tp, fp, fn = 0, 0, 0
-            elif len(unique_labels) < 2 and all_true_labels[0] != all_predicted_labels[0]:
-                if all_true_labels[0] == 1:
-                    fn = len(all_true_labels)
-                    tp, fp, tn = 0, 0, 0
-                else:
-                    fp = len(all_true_labels)
-                    tp, fn, tn = 0, 0, 0
-            else:
-                cm = confusion_matrix(all_true_labels, all_predicted_labels, labels=[0, 1])
-                if cm.size == 4:
-                    tn, fp, fn, tp = cm.ravel()
-                elif cm.size == 1:
-                    if all_true_labels[0] == 0:
-                        tn = cm[0][0]
-                        tp, fp, fn = 0, 0, 0
-                    else:
-                        tp = cm[0][0]
-                        tn, fp, fn = 0, 0, 0
-                elif cm.size == 2:
-                    tn = sum(1 for t, p in zip(all_true_labels, all_predicted_labels) if t == 0 and p == 0)
-                    fp = sum(1 for t, p in zip(all_true_labels, all_predicted_labels) if t == 0 and p == 1)
-                    fn = sum(1 for t, p in zip(all_true_labels, all_predicted_labels) if t == 1 and p == 0)
-                    tp = sum(1 for t, p in zip(all_true_labels, all_predicted_labels) if t == 1 and p == 1)
-                else:
-                    print(f"Warning: Unexpected confusion matrix shape: {cm.shape}. Cannot calculate TP/FP/TN/FN.")
-                    tn, fp, fn, tp = 0, 0, 0, 0
-
-            metrics["true_positives"] = int(tp)
-            metrics["false_positives"] = int(fp)
-            metrics["true_negatives"] = int(tn)
-            metrics["false_negatives"] = int(fn)
-        except Exception as e:
-            print(f"Error calculating confusion matrix components: {e}")
-            metrics["true_positives"] = 'Error'
-            metrics["false_positives"] = 'Error'
-            metrics["true_negatives"] = 'Error'
-            metrics["false_negatives"] = 'Error'
-
-    metrics["total_sentences_processed_for_metrics"] = len(all_true_labels)
-    if len(all_true_labels) > 0:
-        metrics["positive_sentences_in_truth"] = sum(all_true_labels)
-        metrics["negative_sentences_in_truth"] = len(all_true_labels) - sum(all_true_labels)
 
     return metrics
 
@@ -328,17 +249,10 @@ def main():
     parser.add_argument("model_path", type=str, help="Path to the model checkpoint directory")
     parser.add_argument("data_path", type=str, help="Path to the input JSON data file")
     parser.add_argument("--output", type=str, default="./results", help="Directory to save results and predictions")
-    parser.add_argument("--p_threshold", type=float, default=50.0, help="Percentile threshold for delta scores (for percentile strategy)")
     parser.add_argument("--min_delta", type=float, default=0.01, help="Minimum positive delta required")
     parser.add_argument("--max_length", type=int, default=1930, help="Maximum sequence length for tokenization")
-    parser.add_argument("--split", type=float, default=0.9, help="Train/test split ratio")
     parser.add_argument("--batch_size", type=int, default=6, help="Batch size for inference")
-    parser.add_argument("--strategy", type=str, default="percentile", choices=["percentile", "adaptive", "margin", "ensemble"], help="Inference strategy to use")
-    parser.add_argument("--adaptive_min_delta", type=float, default=0.15, help="Min delta threshold for adaptive strategy")
-    parser.add_argument("--adaptive_gap", action="store_true", help="Enable gap detection for adaptive strategy")
-    parser.add_argument("--margin_m1", type=float, default=0.5, help="m1 for margin strategy")
-    parser.add_argument("--margin_m2", type=float, default=0.3, help="m2 for margin strategy")
-    parser.add_argument("--margin_m3", type=float, default=0.1, help="m3 for margin strategy")
+    parser.add_argument("--strategy", type=str, default="loss_aware", choices=["loss_aware", "multi_scale", "dynamic", "hierarchical", "ensemble_v2"], help="Inference strategy to use")
 
     args = parser.parse_args()
     os.makedirs(args.output, exist_ok=True)
@@ -370,39 +284,10 @@ def main():
         print("Error: Data should be a non-empty list of examples.")
         return
 
-    split_idx = int(len(raw_data) * args.split)
-    if split_idx == len(raw_data) and len(raw_data) > 0:
-        split_idx = len(raw_data) - 1
-
-    if split_idx <= 0 and len(raw_data) > 0:
-        test_data = raw_data
-        train_data = []
-        print("Warning: Split resulted in no training data. Using all data for testing.")
-    elif split_idx >= len(raw_data):
-        train_data = raw_data
-        test_data = []
-        print("Warning: Split resulted in no testing data.")
-    else:
-        train_data = raw_data[:split_idx]
-        test_data = raw_data[split_idx:]
-
-    print(f"Data split: {len(train_data)} train, {len(test_data)} test examples.")
-
-    if not test_data:
-        print("No test data to evaluate. Exiting.")
-        return
+    split_idx = int(len(raw_data) * 0.9)
+    test_data = raw_data[split_idx:]
 
     print("\nEvaluating model on test data...")
-
-    # Prepare strategy-specific kwargs
-    strategy_kwargs = {}
-    if args.strategy == "adaptive":
-        strategy_kwargs["min_delta_threshold"] = args.adaptive_min_delta
-        strategy_kwargs["use_gap_detection"] = args.adaptive_gap
-    elif args.strategy == "margin":
-        strategy_kwargs["m1"] = args.margin_m1
-        strategy_kwargs["m2"] = args.margin_m2
-        strategy_kwargs["m3"] = args.margin_m3
 
     metrics = evaluate_model(
         test_data=test_data,
@@ -410,12 +295,9 @@ def main():
         model_path=args.model_path,
         tokenizer=tokenizer,
         max_length=args.max_length,
-        delta_percentile_threshold=args.p_threshold,
         min_positive_delta=args.min_delta,
-        output_predictions_path=None,
         batch_size=args.batch_size,
         strategy=args.strategy,
-        strategy_kwargs=strategy_kwargs,
     )
 
     metrics_path = os.path.join(args.output, "metrics.json")
@@ -425,35 +307,6 @@ def main():
         print(f"\nDetailed metrics saved to: {metrics_path}")
     except IOError as e:
         print(f"Error saving metrics to {metrics_path}: {e}")
-
-    print("\n" + "=" * 50)
-    print("EVALUATION RESULTS")
-    print("=" * 50)
-    if "error" in metrics:
-        print(f"An error occurred during metric calculation: {metrics['error']}")
-    else:
-        print(f"Accuracy:  {metrics.get('accuracy', 0.0):.4f}")
-        print(f"Precision: {metrics.get('precision', 0.0):.4f}")
-        print(f"Recall:    {metrics.get('recall', 0.0):.4f}")
-        print(f"F1 Score:  {metrics.get('f1', 0.0):.4f}")
-        print("-" * 50)
-        if "true_positives" in metrics:
-            print("Confusion Matrix:")
-            print(f"True Positives:  {metrics.get('true_positives', 'N/A')}")
-            print(f"False Positives: {metrics.get('false_positives', 'N/A')}")
-            print(f"True Negatives:  {metrics.get('true_negatives', 'N/A')}")
-            print(f"False Negatives: {metrics.get('false_negatives', 'N/A')}")
-            print("-" * 50)
-            print("Dataset Statistics (from processed labels for metrics):")
-            print(f"Total sentences processed for metrics: {metrics.get('total_sentences_processed_for_metrics', 'N/A')}")
-            if metrics.get('total_sentences_processed_for_metrics', 0) > 0:
-                positive_in_truth = metrics.get('positive_sentences_in_truth', 0)
-                total_processed = metrics.get('total_sentences_processed_for_metrics', 1)
-                negative_in_truth = metrics.get('negative_sentences_in_truth', 0)
-                positive_percentage_str = f"{(positive_in_truth/total_processed):.2%}" if total_processed > 0 else "N/A"
-                print(f"Positive sentences in truth:  {positive_in_truth} ({positive_percentage_str})")
-                negative_percentage_str = f"{(negative_in_truth/total_processed):.2%}" if total_processed > 0 else "N/A"
-                print(f"Negative sentences in truth:  {negative_in_truth} ({negative_percentage_str})")
 
 if __name__ == "__main__":
     try:

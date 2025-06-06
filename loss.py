@@ -7,10 +7,10 @@ class SentenceImportanceLoss(nn.Module):
     def __init__(
         self,
         m1: float = 0.5,
-        m2: float = 0.2,
-        m3: float = 0.05,
-        alpha: float = 1.0,
-        beta: float = 1.0,
+        m2: float = 0.3,
+        m3: float = 0.1,
+        alpha: float = 1.5,
+        beta: float = 1.8,
         gamma: float = 1.0,
         reduction: str = "mean",
     ):

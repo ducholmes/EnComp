@@ -31,7 +31,7 @@ class InferenceStrategy:
 class AdaptiveThresholdStrategy(InferenceStrategy):
     """Adaptive threshold based on delta distribution gaps"""
     
-    def __init__(self, min_delta_threshold: float = 0.1, use_gap_detection: bool = True):
+    def __init__(self, min_delta_threshold: float = 0.0, use_gap_detection: bool = True):
         self.min_delta_threshold = min_delta_threshold
         self.use_gap_detection = use_gap_detection
     
@@ -301,7 +301,7 @@ def run_inference(
         if model.__class__.__name__ == "GemmaTextProbNet":
             micro_bs = 16     # Gemma backbone (model4)
         else:
-            micro_bs = 36     # Default fallback
+            micro_bs = 48     # Default fallback
         input_ids_all      = tokenized_inputs["input_ids"]
         attention_all      = tokenized_inputs["attention_mask"]
         batched_scores_lst = [] #TODO : return to normal code when evaluate on big VRAM GPU.
