@@ -208,15 +208,47 @@ def calculate_deltas_for_subset_with_loading(
     device: torch.device,
     max_length: int,
     batch_size: int = 4,
+    num_pooling_heads: int = 8,
 ) -> List[Dict[str, Any]]:
     """
     Loads the model and then calculates deltas for a subset of data.
     For multiprocessing where model loading happens in the worker.
     """
     try:
-        model = model_class.from_pretrained(model_path)
+        model = model_class.from_pretrained(model_path, num_pooling_heads=num_pooling_heads)
         model_arch_name = model.__class__.__name__
         print(f"Model loaded successfully in worker for device {device}")
+    except Exception as e:
+        print(f"Error loading model in worker for device {device}: {e}")
+        return [{"original_data": ex, "deltas": {}, "n_sentences": len(ex.get("sentences", [])), "error": str(e)} for ex in data_subset]
+
+    results = calculate_deltas_for_subset(
+        data_subset, model, tokenizer, device, max_length, batch_size, model_arch_name
+    )
+    del model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return results
+
+def calculate_deltas_for_subset_with_loading_enhanced(
+    data_subset: List[Dict[str, Any]],
+    model_path: str,
+    model_class: nn.Module,
+    tokenizer: AutoTokenizer,
+    device: torch.device,
+    max_length: int,
+    batch_size: int = 4,
+    num_pooling_heads: int = 8,
+) -> List[Dict[str, Any]]:
+    """
+    Enhanced version that accepts num_pooling_heads parameter.
+    Loads the model and then calculates deltas for a subset of data.
+    For multiprocessing where model loading happens in the worker.
+    """
+    try:
+        model = model_class.from_pretrained(model_path, num_pooling_heads=num_pooling_heads)
+        model_arch_name = model.__class__.__name__
+        print(f"Model loaded successfully in worker for device {device} with {num_pooling_heads} pooling heads")
     except Exception as e:
         print(f"Error loading model in worker for device {device}: {e}")
         return [{"original_data": ex, "deltas": {}, "n_sentences": len(ex.get("sentences", [])), "error": str(e)} for ex in data_subset]
@@ -239,6 +271,7 @@ def evaluate_model_strategy_search(
     min_delta_steps: int = 10,
     batch_size: int = 4,
     strategy_configs: Optional[Dict[str, Dict]] = None,
+    num_pooling_heads: int = 8,
 ) -> Dict[str, Any]:
     """
     Evaluate the model by first calculating all deltas, then searching for the best
@@ -248,7 +281,7 @@ def evaluate_model_strategy_search(
     all_examples_with_deltas: List[Dict[str, Any]] = []
     strategy_configs = strategy_configs or {}
 
-    model_instance_for_name = model_class.from_pretrained(model_path)
+    model_instance_for_name = model_class.from_pretrained(model_path, num_pooling_heads=num_pooling_heads)
     model_arch_name = model_instance_for_name.__class__.__name__
     del model_instance_for_name
     if torch.cuda.is_available(): torch.cuda.empty_cache()
@@ -258,7 +291,7 @@ def evaluate_model_strategy_search(
         print("No GPUs detected. Running on CPU.")
         device = torch.device("cpu")
         try:
-            model = model_class.from_pretrained(model_path)
+            model = model_class.from_pretrained(model_path, num_pooling_heads=num_pooling_heads)
         except Exception as e:
             print(f"Error: Could not load model from {model_path} on CPU. {e}")
             raise e
@@ -270,7 +303,7 @@ def evaluate_model_strategy_search(
         print("One GPU detected. Running on cuda:0.")
         device = torch.device("cuda:0")
         try:
-            model = model_class.from_pretrained(model_path)
+            model = model_class.from_pretrained(model_path, num_pooling_heads=num_pooling_heads)
         except Exception as e:
             print(f"Error: Could not load model from {model_path}. {e}")
             raise e
@@ -295,9 +328,9 @@ def evaluate_model_strategy_search(
                     if not data_chunk: continue
                     device = torch.device(f"cuda:{i % num_gpus}")
                     futures.append(executor.submit(
-                        calculate_deltas_for_subset_with_loading,
+                        calculate_deltas_for_subset_with_loading_enhanced,
                         data_chunk, model_path, model_class, tokenizer, device, 
-                        max_length, batch_size
+                        max_length, batch_size, num_pooling_heads
                     ))
                 
                 print("Waiting for delta calculation results from process pool...")
@@ -447,6 +480,7 @@ def main():
     parser.add_argument("--batch_size", type=int, default=36, help="Batch size for delta calculation inference")
     parser.add_argument("--split", type=float, default=0.9)
     parser.add_argument("--strategy_configs_json", type=str, default=None, help="JSON string or path to JSON file with configurations")
+    parser.add_argument("--heads", type=int, default=8, help="Number of pooling heads for multi-head attention pooling")
 
     args = parser.parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
@@ -499,6 +533,7 @@ def main():
     print(f"\nStarting model evaluation with strategy and min_delta search...")
     print(f"Available strategies: loss_aware, multi_scale, dynamic, hierarchical, adaptive, margin, ensemble, percentile")
     print(f"Min delta range: {args.min_delta_min} to {args.min_delta_max} ({args.min_delta_steps} steps)")
+    print(f"Number of pooling heads: {args.heads}")
     
     evaluation_results = evaluate_model_strategy_search(
         test_data=test_data,
@@ -509,7 +544,8 @@ def main():
         min_delta_range=(args.min_delta_min, args.min_delta_max),
         min_delta_steps=args.min_delta_steps,
         batch_size=args.batch_size,
-        strategy_configs=strategy_configs
+        strategy_configs=strategy_configs,
+        num_pooling_heads=args.heads
     )
 
     metrics_path = os.path.join(args.output_dir, "strategy_min_delta_search_results.json")

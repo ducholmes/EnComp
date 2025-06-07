@@ -14,14 +14,14 @@ except LookupError:
     nltk.download('punkt')
 
 # Define the maximum number of sentences to process for removal per example
-MAX_SENTS_FOR_REMOVAL = 50
+MAX_SENTS_FOR_REMOVAL = 68
 
 # Augmentation parameters - MUCH more conservative
-DROP_EXTRA_CRITICAL_PROB = 0.05  # 2% chance to drop extra non-critical when dropping critical
-DROP_EXTRA_NONCRIT_PROB = 0.05   # 2% chance to drop extra non-critical when dropping non-critical  
-PUNCTUATION_INSERTION_PROB = 0.1  # 5% chance to insert punctuation between sentences
-START_END_INSERTION_PROB = 0.1   # 2% chance to add start/end words
-OVERALL_AUGMENTATION_PROB = 0.3   # Only apply augmentation to 30% of examples
+DROP_EXTRA_CRITICAL_PROB = 0.1  # 2% chance to drop extra non-critical when dropping critical
+DROP_EXTRA_NONCRIT_PROB = 0.1   # 2% chance to drop extra non-critical when dropping non-critical  
+PUNCTUATION_INSERTION_PROB = 0.2  # 5% chance to insert punctuation between sentences
+START_END_INSERTION_PROB = 0.2   # 2% chance to add start/end words
+OVERALL_AUGMENTATION_PROB = 0.5   # Only apply augmentation to 30% of examples
 
 # Predefined sets for augmentation (optimized lookup)
 HARMLESS_PUNCTUATIONS = frozenset([',', ';', '/', '~', '•', '|', '→', '→', '※', '◦', '‣'])
@@ -260,7 +260,7 @@ def collate_fn_sent_imp(
             sentence_to_remove = original_sentence_texts[original_idx]
             
             # Create context by removing the specific sentence.
-            ctx_minus_i = full_context_txt.replace(sentence_to_remove, "", 1) # Replace first occurrence
+            ctx_minus_i = full_context_txt.replace(sentence_to_remove, "")
             
             # Clean up multiple newlines that might result from removal
             ctx_minus_i = "\n".join([line for line in ctx_minus_i.splitlines() if line.strip()])

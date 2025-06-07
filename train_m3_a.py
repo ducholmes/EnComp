@@ -71,21 +71,24 @@ def validate_model(model, val_dataloader, loss_criterion, device):
 def get_loss_params_for_epoch(epoch):
     """
     Returns loss parameters based on the current epoch (1-indexed).
-    
-    Stage 1 (epochs 1-3): m1=0.35, m2=0.22, m3=0.04, m4=0.35;
-    Stage 2 (epochs 4+):  m1=0.4,  m2=0.27, m3=0.04, m4=0.35;
     """
     if epoch <= 3:
         # Stage 1
         return {
-            'm1': 0.35, 'm2': 0.22, 'm3': 0.04, 'm4': 0.35,
-            'alpha': 1.3, 'beta': 1.5, 'gamma': 0.4, 'delta_weight': 0.6
+            'm1': 0.3, 'm2': 0.2, 'm3': 0.06, 'm4': 0.25,
+            'alpha': 1.5, 'beta': 2.5, 'gamma': 0.4, 'delta_weight': 0.8
         }
-    else:
+    elif epoch <= 6:
         # Stage 2
         return {
-            'm1': 0.4, 'm2': 0.27, 'm3': 0.04, 'm4': 0.35,
-            'alpha': 1.5, 'beta': 2.0, 'gamma': 0.5, 'delta_weight': 1.0
+            'm1': 0.4, 'm2': 0.3, 'm3': 0.08, 'm4': 0.3,
+            'alpha': 2.0, 'beta': 3.0, 'gamma': 0.5, 'delta_weight': 1.0
+        }
+    else:
+        # Stage 3
+        return {
+            'm1': 0.5, 'm2': 0.35, 'm3': 0.1, 'm4': 0.3,
+            'alpha': 2.5, 'beta': 3.5, 'gamma': 0.5, 'delta_weight': 1.2
         }
 
 def train(args):
@@ -162,8 +165,9 @@ def train(args):
         model = TextProbNet(
             model_name=args.model_name,
             dropout_rate=args.dropout_rate,
+            num_pooling_heads=args.heads,
             attn_implementation=(
-                args.attn_implementation if args.attn_implementation != "none" else None
+                args.attn_imp if args.attn_imp != "none" else None
             ),
             gradient_checkpointing=args.gradient_checkpointing,
         )
@@ -241,22 +245,23 @@ def train(args):
     print(f"  Total Optimization Steps = {total_steps}")
     print(f"  Precision = {pt_dtype}")
     print(f"  Gradient Checkpointing = {args.gradient_checkpointing}")
-    print(f"  Attention Implementation = {args.attn_implementation}")
+    print(f"  Attention Implementation = {args.attn_imp}")
     print("-" * 30)
 
     global_step = 0
     # Track best validation loss for each stage separately
     best_val_loss_stage1 = float("inf")
-    best_val_loss_stage2 = float("inf")
+    best_val_loss_stage2 = float("inf") 
+    best_val_loss_stage3 = float("inf")
     current_loss_criterion = None
     
     for epoch in range(args.num_epochs):
         # Update loss parameters based on current epoch (1-indexed)
         loss_params = get_loss_params_for_epoch(epoch + 1)
-        current_stage = 1 if epoch + 1 <= 3 else 2
+        current_stage = 1 if epoch + 1 <= 3 else 2 if epoch + 1 <= 8 else 3
         
         # Create new loss criterion if parameters changed
-        if current_loss_criterion is None or epoch == 0 or (epoch + 1) == 4:
+        if current_loss_criterion is None or epoch == 0 or (epoch + 1) in [4, 9]:
             current_loss_criterion = SentenceImportanceLoss(
                 m1=loss_params['m1'], m2=loss_params['m2'], m3=loss_params['m3'], m4=loss_params['m4'],
                 alpha=loss_params['alpha'], beta=loss_params['beta'], 
@@ -357,8 +362,10 @@ def train(args):
             # Get the appropriate best loss for current stage
             if current_stage == 1:
                 best_val_loss_current_stage = best_val_loss_stage1
-            else:
+            elif current_stage == 2:
                 best_val_loss_current_stage = best_val_loss_stage2
+            else:
+                best_val_loss_current_stage = best_val_loss_stage3
             
             print(f"Stage {current_stage} - Current val loss: {avg_val_loss:.4f}, Best for this stage: {best_val_loss_current_stage:.4f}")
             
@@ -367,8 +374,10 @@ def train(args):
                 # Update the best loss for current stage
                 if current_stage == 1:
                     best_val_loss_stage1 = avg_val_loss
-                else:
+                elif current_stage == 2:
                     best_val_loss_stage2 = avg_val_loss
+                else:
+                    best_val_loss_stage3 = avg_val_loss
                 
                 if args.saved_models:
                     output_path = os.path.join(args.saved_models, f"stage{current_stage}_epoch_{epoch+1}")
@@ -406,20 +415,21 @@ if __name__ == "__main__":
     parser.add_argument("--saved_models", type=str, default="saved", help="Directory to save model checkpoints.")
     parser.add_argument("--max_seq_length", type=int, default=1930, help="Maximum sequence length.")
     parser.add_argument("--model_name", type=str, default="answerdotai/ModernBERT-large", help="Base HuggingFace model.")
-    parser.add_argument("--dropout_rate", type=float, default=0.15, help="Dropout rate for the custom head.")
+    parser.add_argument("--dropout_rate", type=float, default=0.1, help="Dropout rate for the custom head.")
     parser.add_argument("--lora_r", type=int, default=32, help="LoRA attention dimension (rank).")
     parser.add_argument("--lora_alpha", type=int, default=32, help="LoRA alpha scaling parameter.")
-    parser.add_argument("--lora_dropout", type=float, default=0.15, help="LoRA dropout probability.")
+    parser.add_argument("--lora_dropout", type=float, default=0.1, help="LoRA dropout probability.")
     parser.add_argument("--gradient_checkpointing", default=True, help="Enable gradient checkpointing in base model.")
-    parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["none", "sdpa", "flash_attention_2"])
+    parser.add_argument("--attn_imp", type=str, default="flash_attention_2", choices=["none", "sdpa", "flash_attention_2"])
     parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
     parser.add_argument("--num_epochs", type=int, default=20, help="Number of training epochs.")
     parser.add_argument("--per_device_batch_size", type=int, default=1, help="Batch size per GPU (micro-batch).")
-    parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate.")
+    parser.add_argument("--lr", type=float, default=8e-5, help="Learning rate.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-8, help="AdamW epsilon.")
     parser.add_argument("--warmup_steps", type=int, default=100, help="Linear warmup steps.")
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
     parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
+    parser.add_argument("--heads", type=int, default=8, help="Number of attention heads for pooling.")
 
     args = parser.parse_args()
 
