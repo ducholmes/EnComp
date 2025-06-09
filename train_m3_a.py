@@ -104,7 +104,12 @@ def train(args):
 
     print(f"Loading tokenizer: {args.model_name}")
     try:
-        tokenizer = AutoTokenizer.from_pretrained(args.model_name)
+        # For DeBERTa models, use slow tokenizer to avoid conversion issues
+        if "deberta" in args.model_name.lower():
+            tokenizer = AutoTokenizer.from_pretrained(args.model_name, use_fast=False)
+            print(f"Using slow tokenizer for DeBERTa model: {args.model_name}")
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(args.model_name)
     except Exception as e:
         print(f"Error loading tokenizer '{args.model_name}': {e}")
         return
@@ -173,12 +178,24 @@ def train(args):
         )
         print("Custom model structure loaded.")
 
+        # Programmatically determine LoRA target modules based on model architecture
+        if "modernbert" in args.model_name.lower():
+            target_modules = ["attn.Wo", "attn.Wqkv", "mlp.Wi", "mlp.Wo"]
+            print(f"Detected ModernBERT architecture, using target modules: {target_modules}")
+        elif "deberta" in args.model_name.lower():
+            target_modules = ["query_proj", "key_proj", "value_proj", "dense"]
+            print(f"Detected DeBERTa architecture, using target modules: {target_modules}")
+        else:
+            # Default fallback - try DeBERTa modules first, then ModernBERT
+            target_modules = ["query_proj", "key_proj", "value_proj", "dense"]
+            print(f"Unknown architecture for {args.model_name}, defaulting to DeBERTa target modules: {target_modules}")
+
         lora_config = LoraConfig(
             r=args.lora_r,
             lora_alpha=args.lora_alpha,
             lora_dropout=args.lora_dropout,
             bias="none",
-            target_modules=["attn.Wo", "attn.Wqkv", "mlp.Wi", "mlp.Wo"],
+            target_modules=target_modules,
             task_type=TaskType.FEATURE_EXTRACTION
         )
         print(f"LoRA Config: r={lora_config.r}, alpha={lora_config.lora_alpha}, dropout={lora_config.lora_dropout}")
@@ -413,14 +430,14 @@ if __name__ == "__main__":
 
     parser.add_argument("data_path", type=str, help="Path to the JSON data file.")
     parser.add_argument("--saved_models", type=str, default="saved", help="Directory to save model checkpoints.")
-    parser.add_argument("--max_seq_length", type=int, default=1930, help="Maximum sequence length.")
+    parser.add_argument("--max_seq_length", type=int, default=2000, help="Maximum sequence length.")
     parser.add_argument("--model_name", type=str, default="answerdotai/ModernBERT-large", help="Base HuggingFace model.")
     parser.add_argument("--dropout_rate", type=float, default=0.1, help="Dropout rate for the custom head.")
     parser.add_argument("--lora_r", type=int, default=32, help="LoRA attention dimension (rank).")
     parser.add_argument("--lora_alpha", type=int, default=32, help="LoRA alpha scaling parameter.")
     parser.add_argument("--lora_dropout", type=float, default=0.1, help="LoRA dropout probability.")
     parser.add_argument("--gradient_checkpointing", default=True, help="Enable gradient checkpointing in base model.")
-    parser.add_argument("--attn_imp", type=str, default="flash_attention_2", choices=["none", "sdpa", "flash_attention_2"])
+    parser.add_argument("--attn_imp", type=str, default="flash_attention_2", choices=["eager", "sdpa", "flash_attention_2"])
     parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
     parser.add_argument("--num_epochs", type=int, default=20, help="Number of training epochs.")
     parser.add_argument("--per_device_batch_size", type=int, default=1, help="Batch size per GPU (micro-batch).")

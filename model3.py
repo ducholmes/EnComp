@@ -114,7 +114,7 @@ class TextProbNet(nn.Module):
         self.hidden_dim = config.hidden_size
         model_args = {"config": config}
 
-        if attn_implementation and attn_implementation in ["sdpa", "flash_attention_2"]:
+        if attn_implementation and attn_implementation in ["sdpa", "flash_attention_2", "eager"]:
             if hasattr(torch.nn.functional, "scaled_dot_product_attention"):
                 print(f"Loading model '{model_name}' with attn_implementation='{attn_implementation}'")
                 model_args["attn_implementation"] = attn_implementation

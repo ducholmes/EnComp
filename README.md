@@ -61,3 +61,6 @@ Please consider everything carefully and suggest me next move to mitigate the pr
 Stage 1 (epochs 1-3): m1=0.3,  m2=0.2, m3=0.06; alpha=1.5, beta=2.5, gamma=0.4, delta_weight=1.0; m4 = 0.25
 Stage 2 (epochs 4-8): m1=0.4,  m2=0.3, m3=0.08; alpha=2.0, beta=3.0, gamma=0.5, delta_weight=1.2
 Stage 3 (8+):         m1=0.45, m2=0.35, m3=0.1; alpha=2.0, beta=3.0, gamma=0.5, delta_weight=1.2
+
+--------------------------------------------------
+To train with Deberta-V3, we need to upgrade SentencePiece, Transformers and Pytorch=2.6. Attn_implement should be 'eager'
