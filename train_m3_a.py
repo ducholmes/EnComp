@@ -132,6 +132,9 @@ def train(args):
     train_data = raw_data[:split_idx]
     val_data = raw_data[split_idx:]
     print(f"Data split: {len(train_data)} train, {len(val_data)} validation examples.")
+    if args.checkvram:
+        # Sort training data by full_context length (longest first) to catch OOM early
+        train_data.sort(key=lambda x: len(x.get('full_context', '')), reverse=True)
 
     if not train_data:
         print("Error: No training data after split.")
@@ -148,7 +151,7 @@ def train(args):
         train_dataset,
         batch_size=args.per_device_batch_size,
         collate_fn=collate_wrapper,
-        shuffle=True,
+        shuffle=not args.checkvram,  # Shuffle only if not checking VRAM
         num_workers=args.num_workers,
         pin_memory=True if device.type == "cuda" else False,
     )
@@ -447,6 +450,7 @@ if __name__ == "__main__":
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
     parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
     parser.add_argument("--heads", type=int, default=8, help="Number of attention heads for pooling.")
+    parser.add_argument("--checkvram", default=True, help="check vram mode")
 
     args = parser.parse_args()
 
