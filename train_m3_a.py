@@ -450,7 +450,7 @@ if __name__ == "__main__":
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
     parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
     parser.add_argument("--heads", type=int, default=8, help="Number of attention heads for pooling.")
-    parser.add_argument("--checkvram", default=False, help="check vram mode")
+    parser.add_argument("--checkvram", action='store_true', help="check vram mode")
 
     args = parser.parse_args()
 
