@@ -1,20 +1,16 @@
+import spacy  # Import SpaCy for sentence segmentation
 import torch
 from torch.utils.data import Dataset, DataLoader
 from transformers import PreTrainedTokenizerBase
 import functools
 from typing import List, Dict, Any
 import random
-import nltk
-from nltk.tokenize import sent_tokenize
 
-# Download required NLTK data (run once)
-try:
-    nltk.data.find('tokenizers/punkt')
-except LookupError:
-    nltk.download('punkt')
+# Load SpaCy model for sentence segmentation
+nlp = spacy.load("en_core_web_sm")
 
 # Define the maximum number of sentences to process for removal per example
-MAX_SENTS_FOR_REMOVAL = 68
+MAX_SENTS_FOR_REMOVAL = 70
 
 # Augmentation parameters - MUCH more conservative
 DROP_EXTRA_CRITICAL_PROB = 0.1  # 2% chance to drop extra non-critical when dropping critical
@@ -138,12 +134,9 @@ def apply_sentence_level_augmentation(context_text: str, removed_indices: set,
     if not context_text:  # If context becomes empty, return as is
         return context_text
     
-    # Step 2: Re-tokenize sentences using NLTK for better decomposition
-    try:
-        sentences = sent_tokenize(context_text)
-    except:
-        # Fallback to simple splitting if NLTK fails
-        sentences = [s.strip() for s in context_text.split('.') if s.strip()]
+    # Step 2: Re-tokenize sentences using SpaCy for better decomposition
+    doc = nlp(context_text)
+    sentences = [sent.text.strip() for sent in doc.sents]
     
     if len(sentences) <= 1:
         # Skip punctuation insertion if too few sentences
