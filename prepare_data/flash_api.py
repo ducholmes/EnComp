@@ -2,23 +2,47 @@ import time
 from google import genai
 from google.genai import types
 
-MODEL = "gemini-2.0-flash"
+MODEL = "gemini-2.5-flash-preview-04-17"
 CLIENT = genai.Client(api_key="AIzaSyCkXKam8kK-eJw1C6lBZQZvjw3AOJq4Evw")
+generate_content_config = types.GenerateContentConfig(
+    temperature=0.1,
+    max_output_tokens=30,
+    thinking_config=types.ThinkingConfig(
+        thinking_budget=0,
+    ),
+    response_mime_type="text/plain",
+)
 
 
-def ask_flash(prompt, max_retries=3, retry_delay=2):
+def extract_yes_no(full_response, prompt):
+    if not full_response:
+        return None
+
+    start_text = full_response[:10].lower()
+    if "yes" in start_text:
+        return "yes"
+    elif "no" in start_text:
+        return "no"
+    else:
+        print(f"Failed at <{full_response}> for <{prompt}>")
+        return None
+
+
+def ask_flash(prompt, max_retries=3, retry_delay=2, test=False):
     retries = 0
+    if test:
+        return "no"
 
     while retries <= max_retries:
         try:
-            response = CLIENT.models.generate_content(
-                model=MODEL,
-                contents=[prompt],
-                config=types.GenerateContentConfig(
-                    max_output_tokens=10, temperature=0.1
-                ),
+            response_stream = CLIENT.models.generate_content_stream(
+                model=MODEL, contents=[prompt], config=generate_content_config
             )
-            return response.text
+            full_response = ""
+            for chunk in response_stream:
+                if chunk.text:
+                    full_response += chunk.text
+            return extract_yes_no(full_response, prompt)
 
         except Exception as e:
             retries += 1
@@ -27,3 +51,7 @@ def ask_flash(prompt, max_retries=3, retry_delay=2):
                 return None
             time.sleep(retry_delay)
             retry_delay *= 1.5
+
+
+if __name__ == "__main__":
+    print(ask_flash("How close dog and a wolf are related?"))
