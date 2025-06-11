@@ -2,6 +2,7 @@ import json
 import os
 import argparse
 from flash_api import ask_flash
+from open_ai import ask_open
 import time
 import spacy
 from rapidfuzz import fuzz
@@ -11,7 +12,9 @@ NUM_THREADS = 24
 FUZZY_THRESHOLD = 80
 
 # Load spaCy model
-nlp = spacy.load("en_core_web_lg")
+nlp = spacy.load("en_core_web_lg",exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
+nlp.enable_pipe("senter")
+SOFT_FLAG = None
 
 
 def load_data(filepath, subset_path):
@@ -92,9 +95,12 @@ def generate_soft_labels(question, full_context, sentences):
             "Don't answer this question yourself.\n"
             f"Full context:```\n{full_context}\n```\n"
             f"Instruction: Is this sentence `{sentence}` from context supporting to find the answer for the QUERY? i.e. Is this piece (even partial) critical/a hint/a cue to find the answer?\n"
-            'Consider and answer "yes" or "no" at first, explain shortly if you want'
+            'Consider and answer "yes" or "no" at first, explain just shortly if needed.'
         )
-        soft_label = ask_flash(prompt)
+        if SOFT_FLAG:
+            soft_label = ask_open(prompt)
+        else:
+            soft_label = ask_flash(prompt)
         soft_labels.append(soft_label)
     
     return soft_labels
@@ -229,8 +235,12 @@ if __name__ == "__main__":
         default="0:16",
         help="Slice range in (e.g., '0:10', '5:', ':20')",
     )
+    parser.add_argument("--mode", type=str, default="open")
 
     args = parser.parse_args()
+    SOFT_FLAG = args.mode == "open"
+    NUM_THREADS = 24 if args.mode == "open" else 8
+    
     try:
         print("Loading spaCy model...")
         # Model is already loaded at module level

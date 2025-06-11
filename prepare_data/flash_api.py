@@ -28,7 +28,7 @@ def extract_yes_no(full_response, prompt):
         return None
 
 
-def ask_flash(prompt, max_retries=3, retry_delay=2, test=False):
+def ask_flash(prompt, max_retries=8, retry_delay=30, test=False):
     retries = 0
     if test:
         return "no"
