@@ -2,8 +2,13 @@ import time
 from google import genai
 from google.genai import types
 
-MODEL = "gemini-2.5-flash-preview-04-17"
-CLIENT = genai.Client(api_key="AIzaSyCkXKam8kK-eJw1C6lBZQZvjw3AOJq4Evw")
+MODEL = "gemini-2.5-flash-preview-05-20"
+CLIENT = genai.Client(
+    vertexai=True,
+    project="savefiles-185217",
+    location="global",
+)
+
 generate_content_config = types.GenerateContentConfig(
     temperature=0.1,
     max_output_tokens=30,
@@ -35,8 +40,19 @@ def ask_flash(prompt, max_retries=8, retry_delay=30, test=False):
 
     while retries <= max_retries:
         try:
+            contents = [
+                types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(text=prompt)
+                    ]
+                ),
+            ]
+            
             response_stream = CLIENT.models.generate_content_stream(
-                model=MODEL, contents=[prompt], config=generate_content_config
+                model=MODEL, 
+                contents=contents, 
+                config=generate_content_config
             )
             full_response = ""
             for chunk in response_stream:

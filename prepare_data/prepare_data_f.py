@@ -239,7 +239,7 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
     SOFT_FLAG = args.mode == "open"
-    NUM_THREADS = 24 if args.mode == "open" else 8
+    NUM_THREADS = 24 if args.mode == "open" else 12
     
     try:
         print("Loading spaCy model...")
