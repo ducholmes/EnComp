@@ -72,20 +72,20 @@ def get_loss_params_for_epoch(epoch):
     """
     Returns loss parameters based on the current epoch (1-indexed).
     """
-    if epoch <= 3:
-        # Stage 1
+    if epoch <= 1:
+        # Stage 1 (epoch 1)
         return {
             'm1': 0.3, 'm2': 0.2, 'm3': 0.06, 'm4': 0.25,
             'alpha': 1.5, 'beta': 2.5, 'gamma': 0.4, 'delta_weight': 0.8
         }
-    elif epoch <= 6:
-        # Stage 2
+    elif epoch <= 3:  # Changed from 6 to 3
+        # Stage 2 (epochs 2-3)
         return {
             'm1': 0.4, 'm2': 0.3, 'm3': 0.08, 'm4': 0.3,
             'alpha': 2.0, 'beta': 3.0, 'gamma': 0.5, 'delta_weight': 1.0
         }
     else:
-        # Stage 3
+        # Stage 3 (epochs 4+)
         return {
             'm1': 0.5, 'm2': 0.35, 'm3': 0.1, 'm4': 0.3,
             'alpha': 2.5, 'beta': 3.5, 'gamma': 0.5, 'delta_weight': 1.2
@@ -278,10 +278,10 @@ def train(args):
     for epoch in range(args.num_epochs):
         # Update loss parameters based on current epoch (1-indexed)
         loss_params = get_loss_params_for_epoch(epoch + 1)
-        current_stage = 1 if epoch + 1 <= 3 else 2 if epoch + 1 <= 8 else 3
+        current_stage = 1 if epoch + 1 <= 1 else 2 if epoch + 1 <= 3 else 3
         
-        # Create new loss criterion if parameters changed
-        if current_loss_criterion is None or epoch == 0 or (epoch + 1) in [4, 9]:
+        # Update loss criterion at the beginning of each stage
+        if current_loss_criterion is None or epoch == 0 or (epoch + 1) in [2, 4]:
             current_loss_criterion = SentenceImportanceLoss(
                 m1=loss_params['m1'], m2=loss_params['m2'], m3=loss_params['m3'], m4=loss_params['m4'],
                 alpha=loss_params['alpha'], beta=loss_params['beta'], 
