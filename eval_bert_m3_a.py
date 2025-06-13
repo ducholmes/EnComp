@@ -134,10 +134,7 @@ def calculate_deltas_for_subset(
             padding="longest", truncation=True, max_length=max_length, return_tensors="pt",
         )
         
-        if model_arch_name == "GemmaTextProbNet":
-            micro_bs = 16
-        else:
-            micro_bs = 48
+        micro_bs = 24
 
         input_ids_all = tokenized_inputs["input_ids"]
         attention_all = tokenized_inputs["attention_mask"]
@@ -488,9 +485,17 @@ def main():
     tokenizer_path = args.model_path
     print(f"Loading tokenizer from: {tokenizer_path}")
     try:
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+        config_path = os.path.join(args.model_path, "custom_config.json")
+        with open(config_path, "r") as f:
+            model_config = json.load(f)
+        base_model_name = model_config["model_name"]
+
+        if "deberta" in base_model_name.lower():
+            tokenizer = AutoTokenizer.from_pretrained(base_model_name, use_fast=False)
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(base_model_name)
     except Exception as e:
-        print(f"Error loading tokenizer from {tokenizer_path}: {e}. Ensure tokenizer files are present.")
+        print(f"Error loading tokenizer: {e}. Ensure tokenizer files are present and config is correct.")
         return
 
     print(f"Loading data from: {args.data_path}")
