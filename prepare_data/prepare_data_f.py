@@ -17,19 +17,26 @@ nlp.enable_pipe("senter")
 SOFT_FLAG = None
 
 
-def load_data(filepath, subset_path):
+def load_data(filepath, subset_path=None):
     if not os.path.exists(filepath):
         raise FileNotFoundError(f"File not found: {filepath}")
-    if not os.path.exists(subset_path):
-        raise FileNotFoundError(f"Subset file not found: {subset_path}")
-
+    
     try:
-        with open(subset_path, "r") as f:
-            subset_ids = set(line.strip() for line in f if line.strip())
-
         # Load the full dataset
         with open(filepath, "r", encoding="utf-8") as f:
             full_data = json.load(f)
+
+        # If no subset path provided, return full data
+        if subset_path is None:
+            print(f"Successfully loaded {len(full_data)} records (full dataset)")
+            return full_data
+        
+        # If subset path provided, filter data
+        if not os.path.exists(subset_path):
+            raise FileNotFoundError(f"Subset file not found: {subset_path}")
+            
+        with open(subset_path, "r") as f:
+            subset_ids = set(line.strip() for line in f if line.strip())
 
         subset_data = [
             record for record in full_data if record.get("_id") in subset_ids
@@ -220,19 +227,20 @@ if __name__ == "__main__":
         help="Path to the raw HotpotQA JSON file.",
     )
     parser.add_argument(
-        "subset",
-        type=str,
-        help="Path to the subset.txt",
-    )
-    parser.add_argument(
         "out_path",
         type=str,
         help="Path to save the processed fine-tuning data.",
     )
     parser.add_argument(
+        "--subset",
+        type=str,
+        default=None,
+        help="Path to the subset.txt (optional, if not provided, processes full dataset)",
+    )
+    parser.add_argument(
         "--cut",
         type=str,
-        default="0:16",
+        default="0:10",
         help="Slice range in (e.g., '0:10', '5:', ':20')",
     )
     parser.add_argument("--mode", type=str, default="open")

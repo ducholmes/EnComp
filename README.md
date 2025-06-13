@@ -76,3 +76,6 @@ Instruction: Does this sentence (from the context) `Hacker-Pschorr is a brewery 
 -------------------------------
 Don't trust LLM 100% for soft label on `no` case! So, join `yes` case from HQA and soft label. 
 Think about the merge & decompose (sentence segmentation) tomorrow for good sentence spliting.
+
+------------------------------
+If using gemini-2.5 by vertex-ai, we must install gcloud cli and this https://cloud.google.com/vertex-ai/docs/authentication
