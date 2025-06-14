@@ -7,29 +7,28 @@ from typing import List, Dict, Any
 import random
 
 # Load SpaCy model for sentence segmentation
-nlp = spacy.load("en_core_web_sm")
+nlp = spacy.load("en_core_web_sm",exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
+nlp.enable_pipe("senter")
 
 # Define the maximum number of sentences to process for removal per example
-MAX_SENTS_FOR_REMOVAL = 70
+MAX_SENTS_FOR_REMOVAL = 50
 
 # Augmentation parameters - MUCH more conservative
 DROP_EXTRA_CRITICAL_PROB = 0.1  # 2% chance to drop extra non-critical when dropping critical
 DROP_EXTRA_NONCRIT_PROB = 0.1   # 2% chance to drop extra non-critical when dropping non-critical  
 PUNCTUATION_INSERTION_PROB = 0.2  # 5% chance to insert punctuation between sentences
-START_END_INSERTION_PROB = 0.2   # 2% chance to add start/end words
-OVERALL_AUGMENTATION_PROB = 0.5   # Only apply augmentation to 30% of examples
+START_END_INSERTION_PROB = 0.05   # 2% chance to add start/end words
+OVERALL_AUGMENTATION_PROB = 0.3   # Only apply augmentation to 30% of examples
 
 # Predefined sets for augmentation (optimized lookup)
 HARMLESS_PUNCTUATIONS = frozenset([',', ';', '/', '~', '•', '|', '→', '→', '※', '◦', '‣'])
 START_PHRASES = frozenset([
     "Context begins:", "Reference material:", "Background info:", "Source data:",
-    "Document content:", "Information follows:", "Text excerpt:", "Data source:",
-    "Content preview:", "Material extract:"
+    "Content preview:", "Material extract:", "Text excerpt:", "Data source:",
 ])
 END_PHRASES = frozenset([
     "End of context.", "Source complete.", "Reference ends.", "Data concludes.",
     "Content finished.", "Material ends.", "Text complete.", "Information ends.",
-    "Context concludes.", "Document ends."
 ])
 
 class SentImpSet(Dataset):
@@ -145,7 +144,7 @@ def apply_sentence_level_augmentation(context_text: str, removed_indices: set,
         # Step 3: Light punctuation insertion between sentences
         if rng_state.random() < PUNCTUATION_INSERTION_PROB:
             # Choose random positions to insert punctuation (between sentences)
-            num_insertions = rng_state.randint(1, min(2, len(sentences) - 1))  # Max 2 insertions
+            num_insertions = rng_state.randint(1, min(3, len(sentences) - 1))  # Max 2 insertions
             insertion_positions = rng_state.sample(range(len(sentences) - 1), num_insertions)
             
             # Insert punctuation at chosen positions
