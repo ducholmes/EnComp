@@ -11,7 +11,7 @@ nlp = spacy.load("en_core_web_sm",exclude=['tagger', 'parser', 'ner', 'lemmatize
 nlp.enable_pipe("senter")
 
 # Define the maximum number of sentences to process for removal per example
-MAX_SENTS_FOR_REMOVAL = 50
+MAX_SENTS_FOR_REMOVAL = 45
 
 # Augmentation parameters - MUCH more conservative
 DROP_EXTRA_CRITICAL_PROB = 0.1  # 2% chance to drop extra non-critical when dropping critical
