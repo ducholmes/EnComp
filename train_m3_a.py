@@ -2,7 +2,6 @@ import torch
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
 from torch.amp import GradScaler, autocast
-import torch.cuda as cuda
 
 from transformers import (
     AutoTokenizer,
@@ -28,6 +27,58 @@ from data_load_a import (
 )
 from loss_a import SentenceImportanceLoss
 from model3 import TextProbNet
+
+def create_length_based_dataloaders(train_data, tokenizer, args, collate_wrapper):
+    # Define bins and corresponding batch sizes
+    length_bins = [
+        (0, 250, 16),      # Short contexts
+        (250, 500, 8),     # Medium-short contexts  
+        (500, 1000, 4),    # Medium-long contexts
+        (1000, 2000, 1)    # Long contexts
+    ]
+    
+    # Separate data into bins based on full_context length
+    binned_data = [[] for _ in length_bins]
+    
+    for example in train_data:
+        context_length = len(example.get('full_context', ''))
+        
+        # Find appropriate bin
+        assigned = False
+        for i, (min_len, max_len, _) in enumerate(length_bins):
+            if min_len <= context_length < max_len:
+                binned_data[i].append(example)
+                assigned = True
+                break
+        
+        # Handle edge case for very long contexts (>2000)
+        if not assigned:
+            binned_data[-1].append(example)  # Put in longest bin
+    
+    # Print bin statistics
+    # print("\nLength-based binning statistics:")
+    # for i, (min_len, max_len, batch_size) in enumerate(length_bins):
+    #     print(f"  Bin {i+1} ({min_len}-{max_len} chars): {len(binned_data[i])} examples, batch_size={batch_size}")
+    
+    # Create dataloaders for each bin (only if bin has data)
+    dataloaders = []
+    # Process bins in reverse order (longest first)
+    for i in reversed(range(len(length_bins))):
+        min_len, max_len, batch_size = length_bins[i]
+        if len(binned_data[i]) > 0:
+            dataset = SentImpSet(binned_data[i], tokenizer)
+            dataloader = DataLoader(
+                dataset,
+                batch_size=batch_size,
+                collate_fn=collate_wrapper,
+                shuffle=True,  # Shuffle within each bin
+                num_workers=args.num_workers,
+                pin_memory=True if torch.cuda.is_available() else False,
+            )
+            dataloaders.append((dataloader, f"Bin_{i+1}_{min_len}-{max_len}"))
+            print(f"  Created dataloader for bin {i+1}: {len(dataset)} examples, {len(dataloader)} batches")
+    
+    return dataloaders
 
 def validate_model(model, val_dataloader, loss_criterion, device):
     model.eval()
@@ -78,7 +129,7 @@ def get_loss_params_for_epoch(epoch):
             'm1': 0.3, 'm2': 0.2, 'm3': 0.06, 'm4': 0.25,
             'alpha': 1.5, 'beta': 2.5, 'gamma': 0.4, 'delta_weight': 0.8
         }
-    elif epoch <= 3:  # Changed from 6 to 3
+    elif epoch <= 3:
         # Stage 2 (epochs 2-3)
         return {
             'm1': 0.4, 'm2': 0.3, 'm3': 0.08, 'm4': 0.3,
@@ -87,8 +138,8 @@ def get_loss_params_for_epoch(epoch):
     else:
         # Stage 3 (epochs 4+)
         return {
-            'm1': 0.5, 'm2': 0.35, 'm3': 0.1, 'm4': 0.3,
-            'alpha': 2.5, 'beta': 3.5, 'gamma': 0.5, 'delta_weight': 1.2
+            'm1': 0.45, 'm2': 0.3, 'm3': 0.1, 'm4': 0.3,
+            'alpha': 2.0, 'beta': 3.0, 'gamma': 0.6, 'delta_weight': 1.0
         }
 
 def train(args):
@@ -132,9 +183,6 @@ def train(args):
     train_data = raw_data[:split_idx]
     val_data = raw_data[split_idx:]
     print(f"Data split: {len(train_data)} train, {len(val_data)} validation examples.")
-    if args.checkvram:
-        # Sort training data by full_context length (longest first) to catch OOM early
-        train_data.sort(key=lambda x: len(x.get('full_context', '')), reverse=True)
 
     if not train_data:
         print("Error: No training data after split.")
@@ -146,15 +194,8 @@ def train(args):
         max_length=args.max_seq_length,
     )
 
-    train_dataset = SentImpSet(train_data, tokenizer)
-    train_dataloader = DataLoader(
-        train_dataset,
-        batch_size=args.per_device_batch_size,
-        collate_fn=collate_wrapper,
-        shuffle=not args.checkvram,  # Shuffle only if not checking VRAM
-        num_workers=args.num_workers,
-        pin_memory=True if device.type == "cuda" else False,
-    )
+    # Always use length-based binning
+    train_dataloaders = create_length_based_dataloaders(train_data, tokenizer, args, collate_wrapper)
 
     val_dataloader = None
     if val_data:
@@ -236,8 +277,11 @@ def train(args):
     model.to(device)
     print(f"Model (with LoRA) loaded to {device}.")
 
-    # Remove the fixed loss_criterion creation - we'll create it dynamically
-    
+    # Calculate total steps for all dataloaders combined
+    total_batches_per_epoch = sum(len(dataloader) for dataloader, _ in train_dataloaders)
+    num_update_steps_per_epoch = max(1, total_batches_per_epoch // args.gradient_accumulation_steps)
+    total_steps = num_update_steps_per_epoch * args.num_epochs
+
     optimizer_grouped_parameters = [
         {
             "params": [p for n, p in model.named_parameters() if p.requires_grad],
@@ -246,9 +290,6 @@ def train(args):
     ]
     optimizer = AdamW(optimizer_grouped_parameters, lr=args.lr, eps=args.adam_epsilon)
     print("Optimizer created for trainable parameters (LoRA + Head).")
-
-    num_update_steps_per_epoch = max(1, len(train_dataloader) // args.gradient_accumulation_steps)
-    total_steps = num_update_steps_per_epoch * args.num_epochs
 
     scheduler = get_linear_schedule_with_warmup(
         optimizer, num_warmup_steps=args.warmup_steps, num_training_steps=total_steps
@@ -259,9 +300,9 @@ def train(args):
 
     print("\n--- Starting LoRA Training ---")
     print(f"  Num Epochs = {args.num_epochs}")
-    print(f"  Per-device Batch Size = {args.per_device_batch_size}")
+    print(f"  Length-based binning = True")
+    print(f"  Total batches per epoch = {total_batches_per_epoch}")
     print(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
-    print(f"  Effective Batch Size = {args.per_device_batch_size * args.gradient_accumulation_steps}")
     print(f"  Total Optimization Steps = {total_steps}")
     print(f"  Precision = {pt_dtype}")
     print(f"  Gradient Checkpointing = {args.gradient_checkpointing}")
@@ -295,85 +336,90 @@ def train(args):
         
         model.train()
         total_train_loss = 0.0
-        peak_vram_gb = 0
-        progress_bar = tqdm(
-            enumerate(train_dataloader),
-            total=len(train_dataloader),
-            desc=f"Epoch {epoch+1}/{args.num_epochs} Training",
-            leave=False, dynamic_ncols=True, file=sys.stdout
-        )
+        total_processed_batches = 0
 
-        for step, batch in progress_bar:
-            try:
-                input_ids = batch["input_ids"].to(device, non_blocking=True)
-                attention_mask = batch["attention_mask"].to(device, non_blocking=True)
-                origin_ids = batch["origin_ids"]
-                context_indices = batch["context_indices"]
-                labels_map = batch["labels_map"]
-            except Exception as e:
-                print(f"\nError moving batch {step} data to device: {e}")
-                continue
+        # Process all dataloaders in order (longest bins first)
+        for dataloader_idx, (dataloader, bin_name) in enumerate(train_dataloaders):
+            print(f"\nProcessing {bin_name} ({len(dataloader)} batches)")
+            
+            progress_bar = tqdm(
+                enumerate(dataloader),
+                total=len(dataloader),
+                desc=f"Epoch {epoch+1}/{args.num_epochs} {bin_name}",
+                leave=True, dynamic_ncols=True, file=sys.stdout
+            )
 
-            try:
-                with autocast(device_type='cuda'):
-                    probabilities, _ = model(
-                        input_ids=input_ids, attention_mask=attention_mask
+            for step, batch in progress_bar:
+                try:
+                    input_ids = batch["input_ids"].to(device, non_blocking=True)
+                    attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+                    origin_ids = batch["origin_ids"]
+                    context_indices = batch["context_indices"]
+                    labels_map = batch["labels_map"]
+                except Exception as e:
+                    print(f"\nError moving batch {step} data to device: {e}")
+                    continue
+
+                try:
+                    with autocast(device_type='cuda'):
+                        probabilities, _ = model(
+                            input_ids=input_ids, attention_mask=attention_mask
+                        )
+                        loss = current_loss_criterion(
+                            model_outputs=probabilities,
+                            origin_ids=origin_ids,
+                            context_indices=context_indices,
+                            labels_map=labels_map,
+                        )
+                except Exception as e:
+                    print(f"\nError during model forward pass (step {step}): {e}")
+                    continue
+
+                if isinstance(loss, torch.Tensor):
+                    loss = loss / args.gradient_accumulation_steps
+                else:
+                    print(f"\nWarning: Loss is not a tensor at step {step}. Type: {type(loss)}. Skipping.")
+                    continue
+
+                scaler.scale(loss).backward()
+
+                if (total_processed_batches + 1) % args.gradient_accumulation_steps == 0 or (
+                    dataloader_idx == len(train_dataloaders) - 1 and step + 1 == len(dataloader)
+                ):
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(
+                        [p for p in model.parameters() if p.requires_grad],
+                        args.max_grad_norm
                     )
-                    loss = current_loss_criterion(
-                        model_outputs=probabilities,
-                        origin_ids=origin_ids,
-                        context_indices=context_indices,
-                        labels_map=labels_map,
-                    )
-            except Exception as e:
-                print(f"\nError during model forward pass (step {step}): {e}")
-                continue
+                    scaler.step(optimizer)
+                    scaler.update()
+                    scheduler.step()
+                    optimizer.zero_grad(set_to_none=True)
+                    global_step += 1
 
-            if isinstance(loss, torch.Tensor):
-                loss = loss / args.gradient_accumulation_steps
-            else:
-                print(f"\nWarning: Loss is not a tensor at step {step}. Type: {type(loss)}. Skipping.")
-                continue
+                if isinstance(loss, torch.Tensor):
+                    accumulated_loss_value = loss.item() * args.gradient_accumulation_steps
+                    total_train_loss += accumulated_loss_value
+                    progress_bar.set_postfix({
+                        "loss": f"{accumulated_loss_value:.4f}",
+                        "avg_loss": f"{total_train_loss / (total_processed_batches + 1):.4f}",
+                        "lr": f"{scheduler.get_last_lr()[0]:.2e}",
+                        "step": global_step
+                    })
+                else:
+                    progress_bar.set_postfix({
+                        "loss": "N/A",
+                        "avg_loss": f"{total_train_loss / (total_processed_batches + 1):.4f}",
+                        "lr": f"{scheduler.get_last_lr()[0]:.2e}",
+                        "step": global_step
+                    })
 
-            scaler.scale(loss).backward()
-            current_vram_gb = cuda.memory_reserved() / 1024**3
-            peak_vram_gb = max(peak_vram_gb, current_vram_gb)
+                del input_ids, attention_mask, probabilities, loss, batch
+                total_processed_batches += 1
 
-            if (step + 1) % args.gradient_accumulation_steps == 0 or (step + 1) == len(train_dataloader):
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(
-                    [p for p in model.parameters() if p.requires_grad],
-                    args.max_grad_norm
-                )
-                scaler.step(optimizer)
-                scaler.update()
-                scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
-                global_step += 1
-
-            if isinstance(loss, torch.Tensor):
-                accumulated_loss_value = loss.item() * args.gradient_accumulation_steps
-                total_train_loss += accumulated_loss_value
-                progress_bar.set_postfix({
-                    "loss": f"{accumulated_loss_value:.4f}",
-                    "avg_loss": f"{total_train_loss / (step + 1):.4f}",
-                    "lr": f"{scheduler.get_last_lr()[0]:.2e}",
-                    "step": global_step,
-                })
-            else:
-                progress_bar.set_postfix({
-                    "loss": "N/A",
-                    "avg_loss": f"{total_train_loss / (step + 1):.4f}",
-                    "lr": f"{scheduler.get_last_lr()[0]:.2e}",
-                    "step": global_step,
-                })
-
-            del input_ids, attention_mask, probabilities, loss, batch
-
-        avg_train_loss = total_train_loss / len(train_dataloader) if len(train_dataloader) > 0 else 0.0
+        avg_train_loss = total_train_loss / total_processed_batches if total_processed_batches > 0 else 0.0
         print(f"\nEpoch {epoch+1} Average Training Loss: {avg_train_loss:.4f}")
         print(f"Epoch {epoch+1} Ending LR: {scheduler.get_last_lr()[0]:.2e}")
-        print(f"Epoch {epoch+1} Peak VRAM Usage: {peak_vram_gb:.2f}GB")
 
         # Validation and saving logic - compare within the same stage
         if val_dataloader:
@@ -436,13 +482,13 @@ if __name__ == "__main__":
     parser.add_argument("--max_seq_length", type=int, default=2000, help="Maximum sequence length.")
     parser.add_argument("--model_name", type=str, default="answerdotai/ModernBERT-large", help="Base HuggingFace model.")
     parser.add_argument("--dropout_rate", type=float, default=0.1, help="Dropout rate for the custom head.")
-    parser.add_argument("--lora_r", type=int, default=64, help="LoRA attention dimension (rank).")
-    parser.add_argument("--lora_alpha", type=int, default=16, help="LoRA alpha scaling parameter.")
-    parser.add_argument("--lora_dropout", type=float, default=0.15, help="LoRA dropout probability.")
+    parser.add_argument("--lora_r", type=int, default=24, help="LoRA attention dimension (rank).")
+    parser.add_argument("--lora_alpha", type=int, default=32, help="LoRA alpha scaling parameter.")
+    parser.add_argument("--lora_dropout", type=float, default=0.1, help="LoRA dropout probability.")
     parser.add_argument("--gradient_checkpointing", default=True, help="Enable gradient checkpointing in base model.")
     parser.add_argument("--attn_imp", type=str, default="flash_attention_2", choices=["eager", "sdpa", "flash_attention_2"])
     parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
-    parser.add_argument("--num_epochs", type=int, default=12, help="Number of training epochs.")
+    parser.add_argument("--num_epochs", type=int, default=15, help="Number of training epochs.")
     parser.add_argument("--per_device_batch_size", type=int, default=1, help="Batch size per GPU (micro-batch).")
     parser.add_argument("--lr", type=float, default=8e-5, help="Learning rate.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-8, help="AdamW epsilon.")
@@ -450,7 +496,6 @@ if __name__ == "__main__":
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
     parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
     parser.add_argument("--heads", type=int, default=8, help="Number of attention heads for pooling.")
-    parser.add_argument("--checkvram", action='store_true', help="check vram mode")
 
     args = parser.parse_args()
 
