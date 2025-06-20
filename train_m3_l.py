@@ -99,6 +99,13 @@ def train(args):
         print(f"Error loading data: {e}")
         return
 
+    # Sort data by full_context length if requested (longest first)
+    if args.checkvram:
+        print("Sorting training data by context length (longest first)...")
+        raw_data.sort(key=lambda x: len(x.get("full_context", "")), reverse=True)
+        print(f"Data sorted. Longest context: {len(raw_data[0].get('full_context', ''))} chars, "
+              f"Shortest context: {len(raw_data[-1].get('full_context', ''))} chars")
+
     split_idx = int(len(raw_data) * 0.9)
     train_data = raw_data[:split_idx]
     val_data = raw_data[split_idx:]
@@ -115,11 +122,14 @@ def train(args):
     )
 
     train_dataset = SentImpSet(train_data, tokenizer)
+    
+    # Disable shuffle when sorting by length
+    shuffle_train = not args.checkvram
     train_dataloader = DataLoader(
         train_dataset,
         batch_size=args.per_device_batch_size,
         collate_fn=collate_wrapper,
-        shuffle=True,
+        shuffle=shuffle_train,
         num_workers=args.num_workers,
         pin_memory=True if device.type == "cuda" else False,
     )
@@ -226,6 +236,8 @@ def train(args):
     print(f"  Precision = {pt_dtype}")
     print(f"  Gradient Checkpointing = {args.gradient_checkpointing}")
     print(f"  Attention Implementation = {args.attn_implementation}")
+    print(f"  Sort by length = {args.checkvram}")
+    print(f"  Training shuffle = {shuffle_train}")
     print("-" * 30)
 
     global_step = 0
@@ -295,6 +307,7 @@ def train(args):
                     "avg_loss": f"{total_train_loss / (step + 1):.4f}",
                     "lr": f"{scheduler.get_last_lr()[0]:.2e}",
                     "step": global_step,
+                    "vram": f"{current_vram_gb:.1f}GB"
                 })
             else:
                 progress_bar.set_postfix({
@@ -302,6 +315,7 @@ def train(args):
                     "avg_loss": f"{total_train_loss / (step + 1):.4f}",
                     "lr": f"{scheduler.get_last_lr()[0]:.2e}",
                     "step": global_step,
+                    "vram": f"{current_vram_gb:.1f}GB"
                 })
 
             del input_ids, attention_mask, probabilities, loss, batch
@@ -370,6 +384,7 @@ if __name__ == "__main__":
     parser.add_argument("--alpha", type=float, default=1.5)
     parser.add_argument("--beta", type=float, default=2.0)
     parser.add_argument("--gamma", type=float, default=0.4)
+    parser.add_argument("--checkvram", action="store_true")
 
     args = parser.parse_args()
 
