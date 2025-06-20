@@ -22,7 +22,7 @@ import gc
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-from data_load_capped import (
+from data_load_a import (
     SentImpSet,
     collate_fn_sent_imp,
 )
@@ -352,28 +352,28 @@ if __name__ == "__main__":
 
     parser.add_argument("data_path", type=str, help="Path to the JSON data file.")
     parser.add_argument("--saved_models", type=str, default="saved", help="Directory to save model checkpoints.")
-    parser.add_argument("--max_seq_length", type=int, default=1930, help="Maximum sequence length.")
+    parser.add_argument("--max_seq_length", type=int, default=2000, help="Maximum sequence length.")
     parser.add_argument("--model_name", type=str, default="answerdotai/ModernBERT-large", help="Base HuggingFace model.")
     parser.add_argument("--dropout_rate", type=float, default=0.1, help="Dropout rate for the custom head.")
-    parser.add_argument("--lora_r", type=int, default=8, help="LoRA attention dimension (rank).")
+    parser.add_argument("--lora_r", type=int, default=64, help="LoRA attention dimension (rank).")
     parser.add_argument("--lora_alpha", type=int, default=16, help="LoRA alpha scaling parameter.")
     parser.add_argument("--lora_dropout", type=float, default=0.1, help="LoRA dropout probability.")
     parser.add_argument("--gradient_checkpointing", default=True, help="Enable gradient checkpointing in base model.")
     parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["none", "sdpa", "flash_attention_2"])
     parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
-    parser.add_argument("--num_epochs", type=int, default=3, help="Number of training epochs.")
+    parser.add_argument("--num_epochs", type=int, default=15, help="Number of training epochs.")
     parser.add_argument("--per_device_batch_size", type=int, default=1, help="Batch size per GPU (micro-batch).")
-    parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate.")
+    parser.add_argument("--lr", type=float, default=8e-5, help="Learning rate.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-8, help="AdamW epsilon.")
     parser.add_argument("--warmup_steps", type=int, default=100, help="Linear warmup steps.")
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
-    parser.add_argument("--num_workers", type=int, default=10, help="DataLoader workers.")
-    parser.add_argument("--margin_m1", type=float, default=0.5)
-    parser.add_argument("--margin_m2", type=float, default=0.3)
-    parser.add_argument("--margin_m3", type=float, default=0.1)
+    parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
+    parser.add_argument("--margin_m1", type=float, default=0.3)
+    parser.add_argument("--margin_m2", type=float, default=0.2)
+    parser.add_argument("--margin_m3", type=float, default=0.06)
     parser.add_argument("--alpha", type=float, default=1.5)
-    parser.add_argument("--beta", type=float, default=1.0)
-    parser.add_argument("--gamma", type=float, default=1.0)
+    parser.add_argument("--beta", type=float, default=2.0)
+    parser.add_argument("--gamma", type=float, default=0.4)
 
     args = parser.parse_args()
 

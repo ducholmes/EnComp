@@ -18,6 +18,7 @@ import argparse
 from tqdm.auto import tqdm
 import os, sys
 import gc
+import random
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
@@ -25,7 +26,7 @@ from data_load_a import (
     SentImpSet,
     collate_fn_sent_imp,
 )
-from loss_b import SentenceImportanceLoss
+from loss_capped import SentenceImportanceLoss
 from model3 import TextProbNet
 
 def create_length_based_dataloaders(train_data, tokenizer, args, collate_wrapper):
@@ -278,7 +279,11 @@ def train(args):
         total_train_loss = 0.0
         total_processed_batches = 0
 
-        for dataloader_idx, (dataloader, bin_name) in enumerate(train_dataloaders):
+        # Shuffle the order of train_dataloaders every epoch
+        shuffled_train_dataloaders = train_dataloaders.copy()
+        random.shuffle(shuffled_train_dataloaders)
+
+        for dataloader_idx, (dataloader, bin_name) in enumerate(shuffled_train_dataloaders):
             print(f"\nProcessing {bin_name} ({len(dataloader)} batches)")
             progress_bar = tqdm(
                 enumerate(dataloader),
