@@ -174,9 +174,8 @@ class TextProbNet(nn.Module):
 
         pooled_output = self.dropout(pooled_output)
         logits = self.final_classifier(pooled_output)
-        scores = F.gelu(logits)
 
-        return scores.squeeze(-1), avg_attention_weights
+        return logits.squeeze(-1), avg_attention_weights
 
     def merge_lora_weights(self):
         """

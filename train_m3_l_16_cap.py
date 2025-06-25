@@ -26,7 +26,7 @@ from data_load_a import (
     SentImpSet,
     collate_fn_sent_imp,
 )
-from loss_capped import SentenceImportanceLoss
+from loss_a import SentenceImportanceLoss
 from model3 import TextProbNet
 
 def validate_model(model, val_dataloader, loss_criterion, device):
@@ -365,15 +365,15 @@ if __name__ == "__main__":
     parser.add_argument("--per_device_batch_size", type=int, default=1, help="Batch size per GPU (micro-batch).")
     parser.add_argument("--lr", type=float, default=8e-5, help="Learning rate.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-8, help="AdamW epsilon.")
-    parser.add_argument("--warmup_steps", type=int, default=150, help="Linear warmup steps.")
+    parser.add_argument("--warmup_steps", type=int, default=200, help="Linear warmup steps.")
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
     parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
     parser.add_argument("--margin_m1", type=float, default=0.4)
     parser.add_argument("--margin_m2", type=float, default=0.3)
-    parser.add_argument("--margin_m3", type=float, default=0.06)
-    parser.add_argument("--alpha", type=float, default=1.5)
-    parser.add_argument("--beta", type=float, default=2.0)
-    parser.add_argument("--gamma", type=float, default=1.0)
+    parser.add_argument("--margin_m3", type=float, default=0.08)
+    parser.add_argument("--alpha", type=float, default=1.2)
+    parser.add_argument("--beta", type=float, default=1.5)
+    parser.add_argument("--gamma", type=float, default=0.8)
 
     args = parser.parse_args()
 

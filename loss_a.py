@@ -2,17 +2,17 @@ import torch
 import torch.nn as nn
 from typing import Dict
 
+
 class SentenceImportanceLoss(nn.Module):
     def __init__(
         self,
-        m1: float = 0.5,        # margin for ranking loss
-        m2: float = 0.3,        # margin for critical sentence loss
-        m3: float = 0.1,       # margin for non-critical sentence loss
-        m4: float = 0.3,        # threshold for non-answerable context penalty
-        alpha: float = 1.0,     # weight for ranking loss
-        beta: float = 1.0,      # weight for critical loss
-        gamma: float = 1.0,     # weight for non-critical loss
-        delta_weight: float = 1.0, # weight for non-answerable penalty
+        m1: float = 0.5,
+        m2: float = 0.2,
+        m3: float = 0.05,
+        alpha: float = 1.0,
+        beta: float = 1.0,
+        gamma: float = 1.0,
+        bce_weight: float = 0.8,
         reduction: str = "mean",
     ):
         super().__init__()
@@ -21,19 +21,19 @@ class SentenceImportanceLoss(nn.Module):
         self.m1 = m1
         self.m2 = m2
         self.m3 = m3
-        self.m4 = m4
         self.alpha = alpha
         self.beta = beta
         self.gamma = gamma
-        self.delta_weight = delta_weight
+        self.bce_weight = bce_weight
         self.reduction = reduction
+        self.bce_loss = nn.BCEWithLogitsLoss(reduction='none')
 
     def forward(
         self,
-        model_outputs: torch.Tensor,
-        origin_ids: torch.Tensor,
-        context_indices: torch.Tensor,
-        labels_map: Dict[int, torch.Tensor],
+        model_outputs: torch.Tensor, # Shape: [Total_Sequences_In_Batch]
+        origin_ids: torch.Tensor,    # Shape: [Total_Sequences_In_Batch]
+        context_indices: torch.Tensor, # Shape: [Total_Sequences_In_Batch] (0 for full, k+1 for \setminus s_k)
+        labels_map: Dict[int, torch.Tensor], # Maps original example_id to its *full* list/tensor of labels
     ) -> torch.Tensor:
 
         if model_outputs.ndim > 1 and model_outputs.shape[1] == 1:
@@ -44,6 +44,7 @@ class SentenceImportanceLoss(nn.Module):
         device = model_outputs.device
 
         for ex_id in unique_origin_ids:
+            # Mask to get outputs and context_indices for the current example
             example_mask = origin_ids == ex_id
             if not example_mask.any():
                 continue
@@ -51,29 +52,40 @@ class SentenceImportanceLoss(nn.Module):
             ex_outputs = model_outputs[example_mask]
             ex_ctx_indices = context_indices[example_mask]
 
+            # Get the score for the full context (p0)
             p0_mask = ex_ctx_indices == 0
             if not p0_mask.any():
-                # print(f"Warning: No p0 (full context score) found for example {ex_id}. Skipping.")
                 continue
-            
             p0_tensor = ex_outputs[p0_mask]
             if p0_tensor.numel() != 1:
-                # print(f"Warning: Found {p0_tensor.numel()} p0 values for example {ex_id}. Expected 1. Skipping.")
                 continue
+            # p0_tensor is now a scalar tensor
 
+            # Get the original labels for all sentences of this example
             original_labels_for_ex = labels_map.get(ex_id)
             if original_labels_for_ex is None:
-                # print(f"Warning: No labels found in labels_map for example {ex_id}. Skipping.")
                 continue
             original_labels_for_ex = original_labels_for_ex.to(device)
 
-            has_critical_sentences_original = (original_labels_for_ex == 1).any().item()
+            # Check if this is a 'Yes' document (contains any critical sentences)
+            has_critical_sentences = (original_labels_for_ex == 1).any().item()
 
-            actual_deltas = []
-            actual_delta_labels = []
+            if has_critical_sentences:
+                # 'Yes' document: Apply ranking loss + BCE(p0, 1)
+                
+                # Calculate ranking loss (same as before)
+                actual_deltas = []
+                actual_delta_labels = []
 
-            processed_sentence_scores_mask = ex_ctx_indices > 0
-            if processed_sentence_scores_mask.any():
+                processed_sentence_scores_mask = ex_ctx_indices > 0
+                if not processed_sentence_scores_mask.any():
+                    # Only p0 present, can't compute ranking loss
+                    # But we can still apply BCE loss
+                    bce_loss_p0 = self.bce_loss(p0_tensor, torch.ones_like(p0_tensor))
+                    example_loss = self.bce_weight * bce_loss_p0
+                    per_example_losses.append(example_loss)
+                    continue
+
                 scores_for_removed_sents = ex_outputs[processed_sentence_scores_mask]
                 original_indices_of_removed_sents = ex_ctx_indices[processed_sentence_scores_mask] - 1
 
@@ -82,59 +94,74 @@ class SentenceImportanceLoss(nn.Module):
                     original_sent_idx = original_indices_of_removed_sents[i].item()
 
                     if not (0 <= original_sent_idx < len(original_labels_for_ex)):
-                        # print(f"Warning: Invalid original_sent_idx {original_sent_idx} for ex {ex_id}. Skipping delta.")
                         continue
                     
-                    delta_val = p0_tensor.squeeze() - p_k_plus_1_score.squeeze()
-                    actual_deltas.append(delta_val)
+                    delta = p0_tensor - p_k_plus_1_score
+                    actual_deltas.append(delta)
                     actual_delta_labels.append(original_labels_for_ex[original_sent_idx])
 
-            l_rank = torch.tensor(0.0, device=device, requires_grad=p0_tensor.requires_grad)
-            l_crit = torch.tensor(0.0, device=device, requires_grad=p0_tensor.requires_grad)
-            l_noncrit = torch.tensor(0.0, device=device, requires_grad=p0_tensor.requires_grad)
-            l_nonanswerable = torch.tensor(0.0, device=device, requires_grad=p0_tensor.requires_grad)
+                if not actual_deltas:
+                    # No valid deltas, only apply BCE
+                    bce_loss_p0 = self.bce_loss(p0_tensor, torch.ones_like(p0_tensor))
+                    example_loss = self.bce_weight * bce_loss_p0
+                    per_example_losses.append(example_loss)
+                    continue
 
-            if actual_deltas:
+                # Compute ranking loss components
                 deltas_tensor = torch.stack(actual_deltas)
                 labels_for_deltas_tensor = torch.stack(actual_delta_labels).to(dtype=torch.long)
 
-                if has_critical_sentences_original:
-                    crit_mask_for_deltas = labels_for_deltas_tensor == 1
-                    noncrit_mask_for_deltas = labels_for_deltas_tensor == 0
+                crit_mask = labels_for_deltas_tensor == 1
+                noncrit_mask = labels_for_deltas_tensor == 0
 
-                    deltas_crit = deltas_tensor[crit_mask_for_deltas]
-                    deltas_noncrit = deltas_tensor[noncrit_mask_for_deltas]
+                deltas_crit = deltas_tensor[crit_mask]
+                deltas_noncrit = deltas_tensor[noncrit_mask]
 
-                    num_crit_deltas = deltas_crit.shape[0]
-                    num_noncrit_deltas = deltas_noncrit.shape[0]
+                num_crit = deltas_crit.shape[0]
+                num_noncrit = deltas_noncrit.shape[0]
 
-                    if num_crit_deltas > 0 and num_noncrit_deltas > 0:
-                        diffs = deltas_crit.unsqueeze(1) - deltas_noncrit.unsqueeze(0)
-                        l_rank = torch.relu(self.m1 - diffs).sum()
-                    
-                    if num_crit_deltas > 0:
-                        l_crit = torch.relu(self.m2 - deltas_crit).sum()
+                l_rank = torch.tensor(0.0, device=device, requires_grad=deltas_tensor.requires_grad)
+                if num_crit > 0 and num_noncrit > 0:
+                    diffs = deltas_crit.unsqueeze(1) - deltas_noncrit.unsqueeze(0)
+                    l_rank = torch.relu(self.m1 - diffs).sum()
 
-                    if num_noncrit_deltas > 0:
-                        l_noncrit = torch.relu(deltas_noncrit + self.m3).sum()
-                else: 
-                    l_nonanswerable = torch.relu(p0_tensor.squeeze() - self.m4)
-                    if deltas_tensor.numel() > 0:
-                        l_noncrit = torch.relu(deltas_tensor + self.m3).sum()
-            else: 
-                if not has_critical_sentences_original:
-                    l_nonanswerable = torch.relu(p0_tensor.squeeze() - self.m4)
+                l_crit = torch.tensor(0.0, device=device, requires_grad=deltas_tensor.requires_grad)
+                if num_crit > 0:
+                    l_crit = torch.relu(self.m2 - deltas_crit).sum()
 
-            example_loss = (
-                self.alpha * l_rank + 
-                self.beta * l_crit + 
-                self.gamma * l_noncrit + 
-                self.delta_weight * l_nonanswerable
-            )
+                l_noncrit = torch.tensor(0.0, device=device, requires_grad=deltas_tensor.requires_grad)
+                if num_noncrit > 0:
+                    l_noncrit = torch.relu(deltas_noncrit + self.m3).sum()
+
+                ranking_loss = self.alpha * l_rank + self.beta * l_crit + self.gamma * l_noncrit
+                
+                # Add BCE loss for p0 (should be high for answerable documents)
+                bce_loss_p0 = self.bce_loss(p0_tensor, torch.ones_like(p0_tensor))
+                
+                example_loss = ranking_loss + self.bce_weight * bce_loss_p0
+
+            else:
+                # 'No' document: Only BCE losses, push all scores toward 0
+                
+                # BCE loss for p0 (should be low for unanswerable documents)
+                bce_loss_p0 = self.bce_loss(p0_tensor, torch.zeros_like(p0_tensor))
+                
+                # BCE losses for all removal variants (should also be low)
+                processed_sentence_scores_mask = ex_ctx_indices > 0
+                bce_loss_variants = torch.tensor(0.0, device=device, requires_grad=p0_tensor.requires_grad)
+                
+                if processed_sentence_scores_mask.any():
+                    scores_for_removed_sents = ex_outputs[processed_sentence_scores_mask]
+                    bce_loss_variants = self.bce_loss(
+                        scores_for_removed_sents, 
+                        torch.zeros_like(scores_for_removed_sents)
+                    ).sum()
+                
+                example_loss = self.bce_weight * (bce_loss_p0 + bce_loss_variants)
+
             per_example_losses.append(example_loss)
 
         if not per_example_losses:
-            # print("Warning: No examples processed in batch.")
             return torch.tensor(0.0, device=device, requires_grad=True)
 
         final_losses = torch.stack(per_example_losses)
@@ -143,61 +170,77 @@ class SentenceImportanceLoss(nn.Module):
             return final_losses.mean()
         elif self.reduction == "sum":
             return final_losses.sum()
-        else:
+        else:  # 'none'
             return final_losses
 
+
+# --- Example Usage ---
 if __name__ == "__main__":
-    mock_outputs = torch.tensor(
-        [
-            0.8, 0.75, 0.3, 0.78,
-            0.7, 0.65, 0.68,
-            0.6,
-            0.9, 0.2,
-        ]
-    ).float().requires_grad_(True)
-
-    mock_origin_ids = torch.tensor(
-        [0,0,0,0, 
-         1,1,1, 
-         2, 
-         3,3]
-    )
-    mock_context_indices = torch.tensor(
-        [
-            0, 1, 2, 3,
-            0, 1, 2,
-            0,
-            0, 2, 
-        ]
-    )
-
-    mock_labels_map = {
-        0: torch.tensor([0, 1, 0]),
-        1: torch.tensor([0, 0]),
-        2: torch.tensor([]),
-        3: torch.tensor([0, 1, 0]),
-    }
-
+    # Test Case 1: 'Yes' document (has critical sentences)
+    mock_outputs_yes = torch.tensor([
+        0.8,  # p0 (full context)
+        0.3,  # p_s1_removed (critical sentence removed)
+        0.75  # p_s2_removed (non-critical sentence removed)
+    ]).float().requires_grad_(True)
+    
+    mock_origin_ids_yes = torch.tensor([0, 0, 0])
+    mock_context_indices_yes = torch.tensor([0, 2, 3])  # p0, remove s1, remove s2
+    mock_labels_map_yes = {0: torch.tensor([0, 1, 0])}  # s1 is critical
+    
+    # Test Case 2: 'No' document (no critical sentences)
+    mock_outputs_no = torch.tensor([
+        0.4,  # p0 (full context)
+        0.35, # p_s0_removed
+        0.38  # p_s1_removed
+    ]).float().requires_grad_(True)
+    
+    mock_origin_ids_no = torch.tensor([1, 1, 1])
+    mock_context_indices_no = torch.tensor([0, 1, 2])  # p0, remove s0, remove s1
+    mock_labels_map_no = {1: torch.tensor([0, 0])}  # Both non-critical
+    
+    # Combined batch
+    mock_outputs = torch.cat([mock_outputs_yes, mock_outputs_no])
+    mock_origin_ids = torch.cat([mock_origin_ids_yes, mock_origin_ids_no])
+    mock_context_indices = torch.cat([mock_context_indices_yes, mock_context_indices_no])
+    mock_labels_map = {**mock_labels_map_yes, **mock_labels_map_no}
+    
     loss_criterion = SentenceImportanceLoss(
-        m1=0.4, m2=0.15, m3=0.05, m4=0.3, 
-        alpha=1.0, beta=1.0, gamma=1.0, delta_weight=2.0, 
+        m1=0.4, m2=0.15, m3=0.05, 
+        alpha=1.0, beta=1.0, gamma=1.0, 
+        bce_weight=1.0, 
         reduction="mean"
     )
-
+    
     loss_value = loss_criterion(
         model_outputs=mock_outputs,
         origin_ids=mock_origin_ids,
         context_indices=mock_context_indices,
         labels_map=mock_labels_map,
     )
-    print(f"Calculated Enhanced Loss (Capped): {loss_value.item()}")
-
-    expected_loss_ex0 = 0.17
-    expected_loss_ex1 = 0.97 
-    expected_loss_ex2 = 0.60
-    expected_loss_ex3 = 0.0
-    expected_total_mean_loss = (expected_loss_ex0 + expected_loss_ex1 + expected_loss_ex2 + expected_loss_ex3) / 4
     
-    print(f"Expected Mean Loss: {expected_total_mean_loss}")
-    assert abs(loss_value.item() - expected_total_mean_loss) < 1e-6, "Manual calculation mismatch"
-    print("Test passed!")
+    print(f"Combined Loss: {loss_value.item()}")
+    
+    # For inference, you would use: torch.sigmoid(p0) > 0.5 to classify documents
+    print("Note: For inference, use torch.sigmoid(p0) > 0.5 to classify answerability")
+    
+    # Test individual cases
+    loss_yes_only = loss_criterion(
+        model_outputs=mock_outputs_yes,
+        origin_ids=mock_origin_ids_yes,
+        context_indices=mock_context_indices_yes,
+        labels_map=mock_labels_map_yes,
+    )
+    
+    loss_no_only = loss_criterion(
+        model_outputs=mock_outputs_no,
+        origin_ids=mock_origin_ids_no,
+        context_indices=mock_context_indices_no,
+        labels_map=mock_labels_map_no,
+    )
+    
+    print(f"'Yes' document loss: {loss_yes_only.item()}")
+    print(f"'No' document loss: {loss_no_only.item()}")
+    
+    # Verify gradients
+    loss_value.backward()
+    print("Gradients computed successfully!")

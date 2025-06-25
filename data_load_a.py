@@ -11,13 +11,13 @@ nlp = spacy.load("en_core_web_sm",exclude=['tagger', 'parser', 'ner', 'lemmatize
 nlp.enable_pipe("senter")
 
 # Define the maximum number of sentences to process for removal per example
-MAX_SENTS_FOR_REMOVAL = 50
+MAX_SENTS_FOR_REMOVAL = 54
 
 # Augmentation parameters - MUCH more conservative
-DROP_EXTRA_CRITICAL_PROB = 0.1  # 2% chance to drop extra non-critical when dropping critical
-DROP_EXTRA_NONCRIT_PROB = 0.1   # 2% chance to drop extra non-critical when dropping non-critical  
-PUNCTUATION_INSERTION_PROB = 0.2  # 5% chance to insert punctuation between sentences
-START_END_INSERTION_PROB = 0.05   # 2% chance to add start/end words
+DROP_EXTRA_CRITICAL_PROB = 0.1  # chance to drop extra non-critical when dropping critical
+DROP_EXTRA_NONCRIT_PROB = 0.1   # chance to drop extra non-critical when dropping non-critical  
+PUNCTUATION_INSERTION_PROB = 0.2  # chance to insert punctuation between sentences
+START_END_INSERTION_PROB = 0.05   # chance to add start/end words
 OVERALL_AUGMENTATION_PROB = 0.3   # Only apply augmentation to 30% of examples
 
 # Predefined sets for augmentation (optimized lookup)
@@ -95,40 +95,42 @@ def apply_sentence_level_augmentation(context_text: str, removed_indices: set,
     Returns:
         Augmented context text
     """
-    # Step 1: Additional sentence dropping based on what was already removed (from paper)
-    additional_removals = set()
-    
-    for removed_idx in removed_indices:
-        if removed_idx < len(original_labels):
-            is_critical = original_labels[removed_idx] == 1
+    # Step 1: Additional sentence dropping (only for examples with >= 7 sentences)
+    if len(original_sentence_texts) >= 7:
+        additional_removals = set()
+        
+        for removed_idx in removed_indices:
+            if removed_idx < len(original_labels):
+                is_critical = original_labels[removed_idx] == 1
+                
+                if is_critical:
+                    # When dropping critical, small chance to drop 1-2 random non-critical
+                    if rng_state.random() < DROP_EXTRA_CRITICAL_PROB:
+                        available_noncrit = [i for i in range(len(original_labels)) 
+                                           if original_labels[i] == 0 and i not in removed_indices and i not in additional_removals]
+                        if available_noncrit:
+                            num_to_remove = rng_state.choice([1, 2]) if len(available_noncrit) >= 2 else 1
+                            to_remove = rng_state.sample(available_noncrit, min(num_to_remove, len(available_noncrit)))
+                            additional_removals.update(to_remove)
+                else:
+                    # When dropping non-critical, small chance to drop 1 random non-critical
+                    if rng_state.random() < DROP_EXTRA_NONCRIT_PROB:
+                        available_noncrit = [i for i in range(len(original_labels)) 
+                                           if original_labels[i] == 0 and i not in removed_indices and i not in additional_removals]
+                        if available_noncrit:
+                            to_remove = rng_state.choice(available_noncrit)
+                            additional_removals.add(to_remove)
+        
+        # Apply additional removals
+        if additional_removals:
+            for idx in additional_removals:
+                if idx < len(original_sentence_texts):
+                    sentence_to_remove = original_sentence_texts[idx]
+                    context_text = context_text.replace(sentence_to_remove, "", 1)
             
-            if is_critical:
-                # When dropping critical, small chance to drop 1-2 random non-critical
-                if rng_state.random() < DROP_EXTRA_CRITICAL_PROB:
-                    available_noncrit = [i for i in range(len(original_labels)) 
-                                       if original_labels[i] == 0 and i not in removed_indices and i not in additional_removals]
-                    if available_noncrit:
-                        num_to_remove = rng_state.choice([1, 2]) if len(available_noncrit) >= 2 else 1
-                        to_remove = rng_state.sample(available_noncrit, min(num_to_remove, len(available_noncrit)))
-                        additional_removals.update(to_remove)
-            else:
-                # When dropping non-critical, small chance to drop 1 random non-critical
-                if rng_state.random() < DROP_EXTRA_NONCRIT_PROB:
-                    available_noncrit = [i for i in range(len(original_labels)) 
-                                       if original_labels[i] == 0 and i not in removed_indices and i not in additional_removals]
-                    if available_noncrit:
-                        to_remove = rng_state.choice(available_noncrit)
-                        additional_removals.add(to_remove)
-    
-    # Apply additional removals
-    for idx in additional_removals:
-        if idx < len(original_sentence_texts):
-            sentence_to_remove = original_sentence_texts[idx]
-            context_text = context_text.replace(sentence_to_remove, "", 1)
-    
-    # Clean up multiple newlines after additional removals
-    context_text = "\n".join([line for line in context_text.splitlines() if line.strip()])
-    context_text = context_text.strip()
+            # Clean up multiple newlines after additional removals
+            context_text = "\n".join([line for line in context_text.splitlines() if line.strip()])
+            context_text = context_text.strip()
     
     if not context_text:  # If context becomes empty, return as is
         return context_text
