@@ -6,6 +6,11 @@ import functools
 from typing import List, Dict, Any
 import random
 
+# Set global seed for reproducibility
+random.seed(42)
+# Create a global RNG with the seed
+rng = random.Random(42)
+
 # Load SpaCy model for sentence segmentation
 nlp = spacy.load("en_core_web_sm",exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
 nlp.enable_pipe("senter")
@@ -79,8 +84,7 @@ class SentImpSet(Dataset):
 
 def apply_sentence_level_augmentation(context_text: str, removed_indices: set, 
                                     original_sentence_texts: List[str], 
-                                    original_labels: List[int], 
-                                    rng_state: random.Random) -> str:
+                                    original_labels: List[int]) -> str:
     """
     Apply sentence-level data augmentation to context after sentence removal.
     This includes the well-accepted extra sentence dropping from literature.
@@ -90,13 +94,12 @@ def apply_sentence_level_augmentation(context_text: str, removed_indices: set,
         removed_indices: Set of indices that were already removed
         original_sentence_texts: Original sentence texts
         original_labels: Original labels for sentences
-        rng_state: Random number generator for consistency
     
     Returns:
         Augmented context text
     """
     # Step 1: Additional sentence dropping (only for examples with >= 7 sentences)
-    if len(original_sentence_texts) >= 7:
+    if len(original_sentence_texts) >= 5:
         additional_removals = set()
         
         for removed_idx in removed_indices:
@@ -105,20 +108,20 @@ def apply_sentence_level_augmentation(context_text: str, removed_indices: set,
                 
                 if is_critical:
                     # When dropping critical, small chance to drop 1-2 random non-critical
-                    if rng_state.random() < DROP_EXTRA_CRITICAL_PROB:
+                    if rng.random() < DROP_EXTRA_CRITICAL_PROB:
                         available_noncrit = [i for i in range(len(original_labels)) 
                                            if original_labels[i] == 0 and i not in removed_indices and i not in additional_removals]
                         if available_noncrit:
-                            num_to_remove = rng_state.choice([1, 2]) if len(available_noncrit) >= 2 else 1
-                            to_remove = rng_state.sample(available_noncrit, min(num_to_remove, len(available_noncrit)))
+                            num_to_remove = rng.choice([1, 2]) if len(available_noncrit) >= 2 else 1
+                            to_remove = rng.sample(available_noncrit, min(num_to_remove, len(available_noncrit)))
                             additional_removals.update(to_remove)
                 else:
                     # When dropping non-critical, small chance to drop 1 random non-critical
-                    if rng_state.random() < DROP_EXTRA_NONCRIT_PROB:
+                    if rng.random() < DROP_EXTRA_NONCRIT_PROB:
                         available_noncrit = [i for i in range(len(original_labels)) 
                                            if original_labels[i] == 0 and i not in removed_indices and i not in additional_removals]
                         if available_noncrit:
-                            to_remove = rng_state.choice(available_noncrit)
+                            to_remove = rng.choice(available_noncrit)
                             additional_removals.add(to_remove)
         
         # Apply additional removals
@@ -144,14 +147,14 @@ def apply_sentence_level_augmentation(context_text: str, removed_indices: set,
         augmented_context = context_text
     else:
         # Step 3: Light punctuation insertion between sentences
-        if rng_state.random() < PUNCTUATION_INSERTION_PROB:
+        if rng.random() < PUNCTUATION_INSERTION_PROB:
             # Choose random positions to insert punctuation (between sentences)
-            num_insertions = rng_state.randint(1, min(3, len(sentences) - 1))  # Max 2 insertions
-            insertion_positions = rng_state.sample(range(len(sentences) - 1), num_insertions)
+            num_insertions = rng.randint(1, min(3, len(sentences) - 1))  # Max 2 insertions
+            insertion_positions = rng.sample(range(len(sentences) - 1), num_insertions)
             
             # Insert punctuation at chosen positions
             for pos in sorted(insertion_positions, reverse=True):
-                punct = rng_state.choice(list(HARMLESS_PUNCTUATIONS))
+                punct = rng.choice(list(HARMLESS_PUNCTUATIONS))
                 # Insert punctuation between sentences[pos] and sentences[pos+1]
                 if pos + 1 < len(sentences):
                     sentences[pos] += f" {punct}"
@@ -159,12 +162,12 @@ def apply_sentence_level_augmentation(context_text: str, removed_indices: set,
         augmented_context = " ".join(sentences)
     
     # Step 4: Add start/end phrases (very occasionally)
-    if rng_state.random() < START_END_INSERTION_PROB:
-        start_phrase = rng_state.choice(list(START_PHRASES))
+    if rng.random() < START_END_INSERTION_PROB:
+        start_phrase = rng.choice(list(START_PHRASES))
         augmented_context = f"{start_phrase} {augmented_context}"
     
-    if rng_state.random() < START_END_INSERTION_PROB:
-        end_phrase = rng_state.choice(list(END_PHRASES))
+    if rng.random() < START_END_INSERTION_PROB:
+        end_phrase = rng.choice(list(END_PHRASES))
         augmented_context = f"{augmented_context} {end_phrase}"
     
     return augmented_context
@@ -191,9 +194,6 @@ def collate_fn_sent_imp(
     origin_ids = []         # Maps each tokenized sequence back to its original example_id
     context_indices = []    # 0 for full_context, original_sentence_idx + 1 for context \setminus sentence_original_idx
     labels_map = {}         # Maps example_id to its *full, original* tensor of labels
-
-    # Create a single random state for this batch to optimize random calls
-    batch_rng = random.Random()
     
     for example in batch_of_examples:
         example_id = example["example_id"]
@@ -220,7 +220,7 @@ def collate_fn_sent_imp(
 
             if len(critical_indices) >= MAX_SENTS_FOR_REMOVAL:
                 # If critical sentences alone meet or exceed the cap, sample from them
-                indices_of_sentences_for_removal = batch_rng.sample(critical_indices, MAX_SENTS_FOR_REMOVAL)
+                indices_of_sentences_for_removal = rng.sample(critical_indices, MAX_SENTS_FOR_REMOVAL)
             else:
                 # Take all critical sentences
                 indices_of_sentences_for_removal.extend(critical_indices)
@@ -234,7 +234,7 @@ def collate_fn_sent_imp(
                         indices_of_sentences_for_removal.extend(non_critical_indices)
                     else:
                         # Sample from non-critical to fill remaining slots
-                        indices_of_sentences_for_removal.extend(batch_rng.sample(non_critical_indices, remaining_slots))
+                        indices_of_sentences_for_removal.extend(rng.sample(non_critical_indices, remaining_slots))
             
             # Sort for deterministic behavior if seed is set, though order of removal doesn't strictly affect delta calculation itself
             indices_of_sentences_for_removal = sorted(list(set(indices_of_sentences_for_removal)))
@@ -261,9 +261,9 @@ def collate_fn_sent_imp(
             ctx_minus_i = ctx_minus_i.strip()
             
             # Apply augmentation including extra sentence dropping from paper
-            if batch_rng.random() < OVERALL_AUGMENTATION_PROB:
+            if rng.random() < OVERALL_AUGMENTATION_PROB:
                 augmented_ctx_minus_i = apply_sentence_level_augmentation(
-                    ctx_minus_i, {original_idx}, original_sentence_texts, original_labels, batch_rng
+                    ctx_minus_i, {original_idx}, original_sentence_texts, original_labels
                 )
             else:
                 augmented_ctx_minus_i = ctx_minus_i

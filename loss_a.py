@@ -1,6 +1,31 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from typing import Dict
+
+
+class FocalBCELoss(nn.Module):
+    def __init__(self, gamma=2.0, alpha=0.25, reduction='mean'):
+        super(FocalBCELoss, self).__init__()
+        self.gamma = gamma
+        self.alpha = alpha
+        self.reduction = reduction
+
+    def forward(self, inputs, targets):
+        """
+        inputs: raw logits from your model (before sigmoid)
+        targets: binary labels (0 or 1)
+        """
+        BCE_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction='none')
+        pt = torch.exp(-BCE_loss) # Prevents nans
+        F_loss = self.alpha * (1-pt)**self.gamma * BCE_loss
+
+        if self.reduction == 'mean':
+            return F_loss.mean()
+        elif self.reduction == 'sum':
+            return F_loss.sum()
+        else:
+            return F_loss
 
 
 class SentenceImportanceLoss(nn.Module):
@@ -26,7 +51,7 @@ class SentenceImportanceLoss(nn.Module):
         self.gamma = gamma
         self.bce_weight = bce_weight
         self.reduction = reduction
-        self.bce_loss = nn.BCEWithLogitsLoss(reduction='none')
+        self.bce_loss = FocalBCELoss(gamma=2, alpha=0.25, reduction='none')
 
     def forward(
         self,

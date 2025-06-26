@@ -21,6 +21,7 @@ import os, sys
 import gc
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+torch.manual_seed(42)
 
 from data_load_a import (
     SentImpSet,
@@ -205,7 +206,7 @@ def train(args):
             "lr": args.lr,
         }
     ]
-    optimizer = AdamW(optimizer_grouped_parameters, lr=args.lr, eps=args.adam_epsilon)
+    optimizer = AdamW(optimizer_grouped_parameters, lr=args.lr, eps=args.adam_epsilon, weight_decay=0.02)
     print("Optimizer created for trainable parameters (LoRA + Head).")
 
     num_update_steps_per_epoch = max(1, len(train_dataloader) // args.gradient_accumulation_steps)
@@ -368,9 +369,9 @@ if __name__ == "__main__":
     parser.add_argument("--warmup_steps", type=int, default=200, help="Linear warmup steps.")
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
     parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
-    parser.add_argument("--margin_m1", type=float, default=0.4)
-    parser.add_argument("--margin_m2", type=float, default=0.3)
-    parser.add_argument("--margin_m3", type=float, default=0.08)
+    parser.add_argument("--margin_m1", type=float, default=0.3)
+    parser.add_argument("--margin_m2", type=float, default=0.2)
+    parser.add_argument("--margin_m3", type=float, default=0.06)
     parser.add_argument("--alpha", type=float, default=1.2)
     parser.add_argument("--beta", type=float, default=1.5)
     parser.add_argument("--gamma", type=float, default=0.8)
