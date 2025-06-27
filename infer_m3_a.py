@@ -1,9 +1,13 @@
 import torch
 import numpy as np
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
 from transformers import AutoTokenizer
 import torch.nn as nn
 
+
+###############################################################################
+# Inference strategies                                                       #
+###############################################################################
 
 class InferenceStrategy:
     """Base class for inference strategies"""
@@ -26,6 +30,44 @@ class InferenceStrategy:
             List of predictions ('yes'/'no') for each sentence
         """
         raise NotImplementedError
+
+
+# --------------------------------------------------------------------------- #
+# 1) Logistic‑regression strategy                                             #
+# --------------------------------------------------------------------------- #
+class LogisticRegressionStrategy(InferenceStrategy):
+    """Lightweight logistic regression on simple features of Δ.
+
+    lr_coefs : np.ndarray of shape (3,) – learned on a dev split:
+        • coef[0] * Δ
+        • coef[1] * Δ / max|Δ|
+        • coef[2] * rank(Δ)
+    bias is coef[3] if provided, else 0.
+    """
+
+    def __init__(self, lr_coefs: np.ndarray):
+        self.coefs = lr_coefs.astype(np.float32)
+
+    def predict_critical_sentences(self, deltas, min_positive_delta=0.0, **kw):
+        n = len(deltas)
+        preds = ["no"] * n
+        if n == 0:
+            return preds
+
+        vals = np.array(list(deltas.values()), dtype=np.float32)
+        max_abs = np.max(np.abs(vals)) + 1e-9
+        ranks = np.argsort(-vals).argsort() / max(n - 1, 1)  # 0..1
+
+        feats = np.stack([vals, vals / max_abs, ranks], axis=1)  # (n,3)
+        bias = 0.0
+        if self.coefs.shape[0] == 4:
+            bias = self.coefs[3]
+        logits = feats @ self.coefs[:3] + bias
+        probs = 1 / (1 + np.exp(-logits))
+        for i, p in enumerate(probs):
+            if p >= 0.5:
+                preds[i] = "yes"
+        return preds
 
 
 class AdaptiveThresholdStrategy(InferenceStrategy):
@@ -80,7 +122,7 @@ class AdaptiveThresholdStrategy(InferenceStrategy):
 class MarginBasedStrategy(InferenceStrategy):
     """Strategy based on learned margins from loss function"""
     
-    def __init__(self, m1: float = 0.5, m2: float = 0.2, m3: float = 0.05):
+    def __init__(self, m1: float = 0.5, m2: float = 0.3, m3: float = 0.1):
         self.m1 = m1
         self.m2 = m2
         self.m3 = m3
@@ -132,9 +174,12 @@ class EnsembleStrategy(InferenceStrategy):
     def __init__(self, strategies: List[InferenceStrategy] = None):
         if strategies is None:
             self.strategies = [
+                AdaptiveThresholdStrategy(min_delta_threshold=0.25, use_gap_detection=True),
                 AdaptiveThresholdStrategy(min_delta_threshold=0.2, use_gap_detection=True),
                 AdaptiveThresholdStrategy(min_delta_threshold=0.15, use_gap_detection=True),
+                AdaptiveThresholdStrategy(min_delta_threshold=0.1, use_gap_detection=True),
                 MarginBasedStrategy(m2=0.3),
+                MarginBasedStrategy(m2=0.2),
                 PercentileStrategy(percentile_threshold=50.0),
             ]
         else:
@@ -205,6 +250,48 @@ class PercentileStrategy(InferenceStrategy):
         return predictions
 
 
+###############################################################################
+# Two‑stage document‑first strategy                                           #
+###############################################################################
+class DocFirstInferenceStrategy(InferenceStrategy):
+    """Stage‑1: decide if doc contains *any* support.
+
+    If yes → Stage‑2 sentence classifier (delegate strategy).
+    """
+
+    def __init__(
+        self,
+        base_strategy: InferenceStrategy,
+        tau: float = 1.0,
+        T_doc: float = 0.5,
+    ):
+        self.base_strategy = base_strategy
+        self.tau = tau
+        self.T_doc = T_doc  # sigmoid threshold on p0
+
+    @staticmethod
+    def _sigmoid(x: float) -> float:
+        return 1 / (1 + np.exp(-x))
+
+    def predict_critical_sentences(
+        self,
+        deltas: Dict[int, float],
+        p0: float,
+        min_positive_delta: float = 0.0,
+        **kwargs,
+    ) -> List[str]:
+        n = len(deltas)
+        # --- Stage‑1: document‑level check ---------------------------------- #
+        if self._sigmoid(p0) < self.T_doc:
+            return ["no"] * n
+
+        # --- Stage‑2: per‑sentence classification --------------------------- #
+        scaled = {i: d / self.tau for i, d in deltas.items()}
+        return self.base_strategy.predict_critical_sentences(
+            scaled, min_positive_delta=min_positive_delta, **kwargs
+        )
+
+
 def run_inference(
     data_examples: List[Dict[str, Any]],
     model: nn.Module,
@@ -214,10 +301,16 @@ def run_inference(
     strategy: str = "percentile",
     delta_percentile_threshold: float = 90.0,
     min_positive_delta: float = 0.0,
+    # Document‑level params for doc-first strategy
+    T_doc: float = 0.5,
+    tau: float = 1.0,
+    # Sentence strategy params for doc-first
+    sent_strategy: str = "adaptive",  # Changed default from "fixed" to "adaptive"
+    lr_coefs: Optional[np.ndarray] = None,
     **strategy_kwargs
 ) -> List[Dict[str, Any]]:
     """
-    Enhanced run_inference with multiple strategy options while maintaining API compatibility.
+    Enhanced run_inference with multiple strategy options including doc-first approach.
     
     Args:
         data_examples: List of input dictionaries ('question', 'full_context', 'sentences')
@@ -225,9 +318,13 @@ def run_inference(
         tokenizer: The tokenizer instance
         device: Device to run inference on
         max_length: Maximum sequence length for tokenizer
-        strategy: Strategy to use ('percentile', 'adaptive', 'margin', 'ensemble')
+        strategy: Strategy to use ('percentile', 'adaptive', 'margin', 'ensemble', 'doc_first')
         delta_percentile_threshold: Percentile threshold (for percentile strategy)
         min_positive_delta: Minimum positive delta required
+        T_doc: Document-level threshold for doc-first strategy
+        tau: Scaling factor for doc-first strategy
+        sent_strategy: Sentence-level strategy for doc-first ("adaptive" or "logreg")
+        lr_coefs: Coefficients for logistic regression sentence strategy
         **strategy_kwargs: Additional parameters for specific strategies
         
     Returns:
@@ -235,7 +332,23 @@ def run_inference(
     """
     
     # Initialize strategy
-    if strategy == "percentile":
+    if strategy == "doc_first":
+        # Select sentence-level strategy for doc-first approach
+        if sent_strategy == "adaptive":
+            base_strat = AdaptiveThresholdStrategy(min_delta_threshold=0.1, use_gap_detection=True)
+        elif sent_strategy == "logreg":
+            if lr_coefs is None:
+                raise ValueError("lr_coefs must be provided for logreg strategy")
+            base_strat = LogisticRegressionStrategy(lr_coefs)
+        else:
+            raise ValueError(f"Unknown sent_strategy: {sent_strategy}")
+        
+        inference_strategy = DocFirstInferenceStrategy(
+            base_strategy=base_strat,
+            tau=tau,
+            T_doc=T_doc,
+        )
+    elif strategy == "percentile":
         inference_strategy = PercentileStrategy(delta_percentile_threshold)
     elif strategy == "adaptive":
         inference_strategy = AdaptiveThresholdStrategy(**strategy_kwargs)
@@ -243,6 +356,10 @@ def run_inference(
         inference_strategy = MarginBasedStrategy(**strategy_kwargs)
     elif strategy == "ensemble":
         inference_strategy = EnsembleStrategy()
+    elif strategy == "logreg":
+        if lr_coefs is None:
+            raise ValueError("lr_coefs must be provided for logreg strategy")
+        inference_strategy = LogisticRegressionStrategy(lr_coefs)
     else:
         raise ValueError(f"Unknown strategy: {strategy}")
     
@@ -304,7 +421,7 @@ def run_inference(
             micro_bs = 48     # Default fallback
         input_ids_all      = tokenized_inputs["input_ids"]
         attention_all      = tokenized_inputs["attention_mask"]
-        batched_scores_lst = [] #TODO : return to normal code when evaluate on big VRAM GPU.
+        batched_scores_lst = []
 
         with torch.inference_mode(), torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
             for j in range(0, input_ids_all.size(0), micro_bs):
@@ -348,9 +465,15 @@ def run_inference(
 
         # --- Step 3: Apply inference strategy ---
         if deltas:
-            predicted_labels = inference_strategy.predict_critical_sentences(
-                deltas, min_positive_delta, **strategy_kwargs
-            )
+            # For doc-first strategy, pass p0 score
+            if strategy == "doc_first":
+                predicted_labels = inference_strategy.predict_critical_sentences(
+                    deltas, p0=s0, min_positive_delta=min_positive_delta, **strategy_kwargs
+                )
+            else:
+                predicted_labels = inference_strategy.predict_critical_sentences(
+                    deltas, min_positive_delta=min_positive_delta, **strategy_kwargs
+                )
         else:
             predicted_labels = ["no"] * n_sentences
 
@@ -400,6 +523,40 @@ def run_ensemble_inference(data_examples, model, tokenizer, device, max_length, 
     )
 
 
+def run_logreg(
+    data_examples, model, tokenizer, device, max_length,
+    lr_coefs: np.ndarray,
+    **kwargs,
+):
+    """Run inference with logistic regression strategy"""
+    return run_inference(
+        data_examples, model, tokenizer, device, max_length,
+        strategy="logreg",
+        lr_coefs=lr_coefs,
+        **kwargs
+    )
+
+
+def run_doc_first_inference(
+    data_examples, model, tokenizer, device, max_length,
+    T_doc: float = 0.5,
+    tau: float = 1.0,
+    sent_strategy: str = "adaptive",
+    lr_coefs: Optional[np.ndarray] = None,
+    **kwargs,
+):
+    """Run inference with document-first two-stage strategy"""
+    return run_inference(
+        data_examples, model, tokenizer, device, max_length,
+        strategy="doc_first",
+        T_doc=T_doc,
+        tau=tau,
+        sent_strategy=sent_strategy,
+        lr_coefs=lr_coefs,
+        **kwargs
+    )
+
+
 # Example usage:
 """
 # Use your original percentile strategy (default)
@@ -417,8 +574,18 @@ results = run_inference(data_examples, model, tokenizer, device, max_length,
 results = run_inference(data_examples, model, tokenizer, device, max_length, 
                        strategy="ensemble")
 
+# Use logistic regression strategy
+results = run_inference(data_examples, model, tokenizer, device, max_length, 
+                       strategy="logreg", lr_coefs=your_coefficients)
+
+# Use document-first two-stage strategy
+results = run_inference(data_examples, model, tokenizer, device, max_length, 
+                       strategy="doc_first", T_doc=0.5, tau=1.0, sent_strategy="adaptive")
+
 # Or use convenience functions
 results = run_adaptive_inference(data_examples, model, tokenizer, device, max_length)
 results = run_margin_inference(data_examples, model, tokenizer, device, max_length)
 results = run_ensemble_inference(data_examples, model, tokenizer, device, max_length)
+results = run_logreg(data_examples, model, tokenizer, device, max_length, lr_coefs=your_coefficients)
+results = run_doc_first_inference(data_examples, model, tokenizer, device, max_length)
 """
