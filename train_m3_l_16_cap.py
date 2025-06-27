@@ -109,14 +109,20 @@ def train(args):
     if not train_data:
         print("Error: No training data after split.")
         return
-
+    
+    if args.labelf:
+        print("Using label_f for hard+soft labels.")
+        label_tag = "label_f"
+    else:
+        label_tag = "label"
+        
     collate_wrapper = functools.partial(
         collate_fn_sent_imp,
         tokenizer=tokenizer,
         max_length=args.max_seq_length,
     )
 
-    train_dataset = SentImpSet(train_data, tokenizer)
+    train_dataset = SentImpSet(train_data, tokenizer, label_tag)
     train_dataloader = DataLoader(
         train_dataset,
         batch_size=args.per_device_batch_size,
@@ -128,7 +134,7 @@ def train(args):
 
     val_dataloader = None
     if val_data:
-        val_dataset = SentImpSet(val_data, tokenizer)
+        val_dataset = SentImpSet(val_data, tokenizer, label_tag)
         val_dataloader = DataLoader(
             val_dataset,
             batch_size=args.per_device_batch_size,
@@ -375,6 +381,7 @@ if __name__ == "__main__":
     parser.add_argument("--alpha", type=float, default=1.2)
     parser.add_argument("--beta", type=float, default=1.5)
     parser.add_argument("--gamma", type=float, default=0.8)
+    parser.add_argument("--labelf", action="store_true")
 
     args = parser.parse_args()
 

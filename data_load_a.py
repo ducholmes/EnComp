@@ -45,7 +45,7 @@ class SentImpSet(Dataset):
     N+1 input sequences per example (or fewer, if sampling occurs).
     """
 
-    def __init__(self, data: List[Dict[str, Any]], tokenizer: PreTrainedTokenizerBase):
+    def __init__(self, data: List[Dict[str, Any]], tokenizer: PreTrainedTokenizerBase, label_tag: str = "label"):
         """
         Args:
             data (List[Dict[str, Any]]): A list of dictionaries, where each dict
@@ -53,6 +53,7 @@ class SentImpSet(Dataset):
         """
         self.data = data
         self.tokenizer = tokenizer
+        self.label_tag = label_tag
 
     def __len__(self) -> int:
         return len(self.data)
@@ -68,7 +69,7 @@ class SentImpSet(Dataset):
         sentence_texts = [s_data["sentence"] for s_data in sentences_data]
         # Convert labels to numerical format (0 for 'no', 1 for 'critical')
         labels = [
-            1 if "yes" in s_data["label"].lower() else 0 for s_data in sentences_data
+            1 if "yes" in s_data[self.label_tag].lower() else 0 for s_data in sentences_data
         ]
 
         example_id = idx # Using actual index as example_id for simplicity
