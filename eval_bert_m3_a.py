@@ -7,19 +7,18 @@ from typing import Dict, Any, List, Tuple, Optional
 import numpy as np
 import os, sys
 import argparse
+import time  # Add time module import
 from sklearn.metrics import (
     accuracy_score,
     precision_score,
     recall_score,
     f1_score,
 )
-from concurrent.futures import ProcessPoolExecutor
-import torch.multiprocessing as mp
 
 # Import strategies from both inference modules
 from infer_m3_b import (
     LossAwareStrategy, 
-    MultiScaleStrategy, 
+    MultiScaleStrategy,  # Keep import for compatibility
     DynamicThresholdStrategy, 
     HierarchicalStrategy, 
     BaseInferenceStrategy
@@ -27,12 +26,12 @@ from infer_m3_b import (
 from infer_m3_a import (
     AdaptiveThresholdStrategy,
     MarginBasedStrategy,
-    EnsembleStrategy,
     PercentileStrategy,
     InferenceStrategy
 )
 from tqdm import tqdm
 from model3 import TextProbNet
+LABEL = "label"
 
 # Helper function to get strategy instances from both modules
 def get_strategy_instance(strategy_name: str, strategy_specific_kwargs: Optional[Dict] = None) -> Any:
@@ -42,7 +41,7 @@ def get_strategy_instance(strategy_name: str, strategy_specific_kwargs: Optional
     if strategy_name == "loss_aware":
         return LossAwareStrategy(**strategy_specific_kwargs)
     elif strategy_name == "multi_scale":
-        return MultiScaleStrategy(**strategy_specific_kwargs)
+        return MultiScaleStrategy(**strategy_specific_kwargs)  # Keep for compatibility
     elif strategy_name == "dynamic":
         return DynamicThresholdStrategy(**strategy_specific_kwargs)
     elif strategy_name == "hierarchical":
@@ -53,16 +52,14 @@ def get_strategy_instance(strategy_name: str, strategy_specific_kwargs: Optional
         return AdaptiveThresholdStrategy(**strategy_specific_kwargs)
     elif strategy_name == "margin":
         return MarginBasedStrategy(**strategy_specific_kwargs)
-    elif strategy_name == "ensemble":
-        return EnsembleStrategy(**strategy_specific_kwargs)
     elif strategy_name == "percentile":
         return PercentileStrategy(**strategy_specific_kwargs)
     
     else:
         raise ValueError(f"Unknown strategy: {strategy_name}")
 
-def calculate_deltas_for_subset(
-    data_subset: List[Dict[str, Any]],
+def calculate_deltas_for_data(
+    data: List[Dict[str, Any]],
     model: nn.Module,
     tokenizer: AutoTokenizer,
     device: torch.device,
@@ -71,7 +68,7 @@ def calculate_deltas_for_subset(
     model_arch_name: str = "default"
 ) -> List[Dict[str, Any]]:
     """
-    Calculates score deltas for a subset of the data on a specified device.
+    Calculates score deltas for the entire dataset on a specified device.
     This function performs the model inference to get s0 and s_i scores.
     Returns a list of dictionaries, each containing 'original_data', 'deltas', and 'n_sentences'.
     """
@@ -80,14 +77,14 @@ def calculate_deltas_for_subset(
     model.eval()
 
     for i in tqdm(
-        range(0, len(data_subset), batch_size),
+        range(0, len(data), batch_size),
         desc=f"Calculating deltas on {device}",
         unit="batch",
-        leave=False,
+        leave=True,
         dynamic_ncols=True,
         file=sys.stdout,
     ):
-        batch_data = data_subset[i : i + batch_size]
+        batch_data = data[i : i + batch_size]
         
         all_texts_to_tokenize: List[Tuple[str, str]] = []
         batch_map: List[Tuple[int, int]] = [] 
@@ -197,66 +194,6 @@ def calculate_deltas_for_subset(
             
     return results_with_deltas
 
-def calculate_deltas_for_subset_with_loading(
-    data_subset: List[Dict[str, Any]],
-    model_path: str,
-    model_class: nn.Module,
-    tokenizer: AutoTokenizer,
-    device: torch.device,
-    max_length: int,
-    batch_size: int = 4,
-    num_pooling_heads: int = 8,
-) -> List[Dict[str, Any]]:
-    """
-    Loads the model and then calculates deltas for a subset of data.
-    For multiprocessing where model loading happens in the worker.
-    """
-    try:
-        model = model_class.from_pretrained(model_path, num_pooling_heads=num_pooling_heads)
-        model_arch_name = model.__class__.__name__
-        print(f"Model loaded successfully in worker for device {device}")
-    except Exception as e:
-        print(f"Error loading model in worker for device {device}: {e}")
-        return [{"original_data": ex, "deltas": {}, "n_sentences": len(ex.get("sentences", [])), "error": str(e)} for ex in data_subset]
-
-    results = calculate_deltas_for_subset(
-        data_subset, model, tokenizer, device, max_length, batch_size, model_arch_name
-    )
-    del model
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    return results
-
-def calculate_deltas_for_subset_with_loading_enhanced(
-    data_subset: List[Dict[str, Any]],
-    model_path: str,
-    model_class: nn.Module,
-    tokenizer: AutoTokenizer,
-    device: torch.device,
-    max_length: int,
-    batch_size: int = 4,
-    num_pooling_heads: int = 8,
-) -> List[Dict[str, Any]]:
-    """
-    Enhanced version that accepts num_pooling_heads parameter.
-    Loads the model and then calculates deltas for a subset of data.
-    For multiprocessing where model loading happens in the worker.
-    """
-    try:
-        model = model_class.from_pretrained(model_path, num_pooling_heads=num_pooling_heads)
-        model_arch_name = model.__class__.__name__
-        print(f"Model loaded successfully in worker for device {device} with {num_pooling_heads} pooling heads")
-    except Exception as e:
-        print(f"Error loading model in worker for device {device}: {e}")
-        return [{"original_data": ex, "deltas": {}, "n_sentences": len(ex.get("sentences", [])), "error": str(e)} for ex in data_subset]
-
-    results = calculate_deltas_for_subset(
-        data_subset, model, tokenizer, device, max_length, batch_size, model_arch_name
-    )
-    del model
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    return results
 
 def evaluate_model_strategy_search(
     test_data: List[Dict[str, Any]],
@@ -274,66 +211,38 @@ def evaluate_model_strategy_search(
     Evaluate the model by first calculating all deltas, then searching for the best
     inference strategy and min_delta combination among predefined options from both modules.
     """
-    num_gpus = torch.cuda.device_count()
     all_examples_with_deltas: List[Dict[str, Any]] = []
     strategy_configs = strategy_configs or {}
 
-    model_instance_for_name = model_class.from_pretrained(model_path, num_pooling_heads=num_pooling_heads)
-    model_arch_name = model_instance_for_name.__class__.__name__
-    del model_instance_for_name
-    if torch.cuda.is_available(): torch.cuda.empty_cache()
+    # Load model
+    print(f"Loading model from: {model_path}")
+    try:
+        model = model_class.from_pretrained(model_path, num_pooling_heads=num_pooling_heads)
+        model_arch_name = model.__class__.__name__
+        print(f"Model loaded successfully: {model_arch_name} with {num_pooling_heads} pooling heads")
+    except Exception as e:
+        print(f"Error: Could not load model from {model_path}. {e}")
+        raise e
+
+    # Determine device
+    if torch.cuda.is_available():
+        device = torch.device("cuda:0")
+        print("Using GPU: cuda:0")
+    else:
+        device = torch.device("cpu")
+        print("Using CPU")
 
     # Delta calculation phase
-    if num_gpus == 0:
-        print("No GPUs detected. Running on CPU.")
-        device = torch.device("cpu")
-        try:
-            model = model_class.from_pretrained(model_path, num_pooling_heads=num_pooling_heads)
-        except Exception as e:
-            print(f"Error: Could not load model from {model_path} on CPU. {e}")
-            raise e
-        all_examples_with_deltas = calculate_deltas_for_subset(
-            test_data, model, tokenizer, device, max_length, batch_size, model_arch_name
-        )
-        del model
-    elif num_gpus == 1:
-        print("One GPU detected. Running on cuda:0.")
-        device = torch.device("cuda:0")
-        try:
-            model = model_class.from_pretrained(model_path, num_pooling_heads=num_pooling_heads)
-        except Exception as e:
-            print(f"Error: Could not load model from {model_path}. {e}")
-            raise e
-        all_examples_with_deltas = calculate_deltas_for_subset(
-            test_data, model, tokenizer, device, max_length, batch_size, model_arch_name
-        )
-        del model
-        if torch.cuda.is_available(): torch.cuda.empty_cache()
-    else:
-        print(f"{num_gpus} GPUs detected. Using ProcessPoolExecutor for delta calculation.")
-        num_processes = min(num_gpus, len(test_data))
-        if num_processes == 0:
-             all_examples_with_deltas = []
-        else:
-            chunk_size = len(test_data) // num_processes
-            data_chunks = [test_data[i:i + chunk_size] for i in range(0, len(test_data), chunk_size)]
-            
-            futures = []
-            with ProcessPoolExecutor(max_workers=num_processes) as executor:
-                print(f"Submitting {len(data_chunks)} chunks to process pool...")
-                for i, data_chunk in enumerate(data_chunks):
-                    if not data_chunk: continue
-                    device = torch.device(f"cuda:{i % num_gpus}")
-                    futures.append(executor.submit(
-                        calculate_deltas_for_subset_with_loading_enhanced,
-                        data_chunk, model_path, model_class, tokenizer, device, 
-                        max_length, batch_size, num_pooling_heads
-                    ))
-                
-                print("Waiting for delta calculation results from process pool...")
-                for future in tqdm(futures, desc="Processing Chunks", unit="chunk"):
-                    all_examples_with_deltas.extend(future.result())
-            print("Delta calculation complete.")
+    print("\n--- Starting Delta Calculation ---")
+    all_examples_with_deltas = calculate_deltas_for_data(
+        test_data, model, tokenizer, device, max_length, batch_size, model_arch_name
+    )
+    
+    # Clean up model after delta calculation
+    del model
+    if torch.cuda.is_available(): 
+        torch.cuda.empty_cache()
+    print("Delta calculation complete.")
 
     # Strategy and Min Delta Search Phase
     print("\n--- Starting Strategy and Min Delta Search ---")
@@ -341,9 +250,9 @@ def evaluate_model_strategy_search(
     # Define all strategies to test from both modules
     strategies_to_evaluate = [
         # From infer_m3_b.py
-        "loss_aware", "multi_scale", "dynamic", "hierarchical",
+        "loss_aware", "dynamic", "hierarchical",  # Removed "multi_scale"
         # From infer_m3_a.py  
-        "adaptive", "margin", "ensemble", "percentile"
+        "adaptive", "margin", "percentile"
     ]
     
     # Generate min_delta values to test
@@ -355,6 +264,7 @@ def evaluate_model_strategy_search(
     best_min_delta = None
     best_metrics = {}
     all_combinations_results = {}
+    strategy_timing_data = {}  # New dictionary to store timing information
 
     total_combinations = len(strategies_to_evaluate) * len(min_delta_values)
     print(f"Total combinations to evaluate: {total_combinations}")
@@ -369,6 +279,8 @@ def evaluate_model_strategy_search(
             continue
         
         all_combinations_results[strategy_name] = {}
+        total_processing_time = 0.0  # Initialize timing counter for this strategy
+        total_examples_processed = 0  # Track number of examples processed
         
         for min_delta in min_delta_values:
             combination_count += 1
@@ -376,6 +288,10 @@ def evaluate_model_strategy_search(
             
             current_true_labels = []
             current_predicted_labels = []
+            
+            # Reset timing for each min_delta value
+            strategy_processing_time = 0.0
+            examples_processed = 0
 
             for example_with_deltas in all_examples_with_deltas:
                 if "error" in example_with_deltas:
@@ -398,8 +314,10 @@ def evaluate_model_strategy_search(
                         'context_length': len(original_example.get("full_context", "").split()),
                     }
                     
+                    # Measure time for strategy prediction
+                    start_time = time.time()
+                    
                     # Call predict_critical_sentences with appropriate parameters
-                    # Both BaseInferenceStrategy and InferenceStrategy have similar interfaces
                     if hasattr(inference_strategy, 'predict_critical_sentences'):
                         try:
                             # Try with context_info first (for infer_m3_b strategies)
@@ -416,10 +334,15 @@ def evaluate_model_strategy_search(
                             )
                     else:
                         predicted_labels_list = ["no"] * n_sentences
+                    
+                    # Calculate elapsed time
+                    elapsed_time = time.time() - start_time
+                    strategy_processing_time += elapsed_time
+                    examples_processed += 1
 
                 sentences_data = original_example.get("sentences", [])
                 for sent_idx, s_data_original in enumerate(sentences_data):
-                    true_label_text = s_data_original.get("label", "no")
+                    true_label_text = s_data_original.get(LABEL, "no")
                     true_label_int = 1 if true_label_text == "yes" else 0
                     current_true_labels.append(true_label_int)
 
@@ -427,6 +350,11 @@ def evaluate_model_strategy_search(
                     pred_label_int = 1 if pred_label_text == "yes" else 0
                     current_predicted_labels.append(pred_label_int)
 
+            # Add timing data for this strategy
+            if examples_processed > 0:
+                total_processing_time += strategy_processing_time
+                total_examples_processed += examples_processed
+            
             # Calculate metrics for current combination
             if not current_true_labels:
                 metrics = {"accuracy": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0, "error": "No labels"}
@@ -447,15 +375,31 @@ def evaluate_model_strategy_search(
                 best_min_delta = min_delta
                 best_metrics = metrics
 
+        # Calculate and store average processing time for this strategy
+        if total_examples_processed > 0:
+            avg_time_per_example = total_processing_time / total_examples_processed
+            strategy_timing_data[strategy_name] = {
+                "total_time": total_processing_time,
+                "examples_processed": total_examples_processed,
+                "avg_time_per_example": avg_time_per_example
+            }
+            print(f"\nStrategy {strategy_name} average processing time: {avg_time_per_example:.6f} seconds per example")
+
     print("\n--- Search Complete ---")
     print(f"Best combination: {best_strategy_name} with min_delta={best_min_delta:.3f}")
     print(f"Best metrics: F1={best_metrics.get('f1', 0):.4f}, P={best_metrics.get('precision', 0):.4f}, R={best_metrics.get('recall', 0):.4f}, Acc={best_metrics.get('accuracy', 0):.4f}")
+    
+    # Print timing information
+    print("\n--- Strategy Timing Information ---")
+    for strategy_name, timing_info in strategy_timing_data.items():
+        print(f"{strategy_name}: {timing_info['avg_time_per_example']:.6f} seconds per example")
 
     final_results = {
         "best_strategy_name": best_strategy_name,
         "best_min_delta": best_min_delta,
         "best_metrics": best_metrics,
         "all_combinations_results": all_combinations_results,
+        "strategy_timing_data": strategy_timing_data,  # Add timing data to results
         "search_parameters": {
             "min_delta_range": min_delta_range,
             "min_delta_steps": min_delta_steps,
@@ -466,20 +410,25 @@ def evaluate_model_strategy_search(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Evaluate sentence importance model with strategy and min_delta search")
+    parser = argparse.ArgumentParser(description="Evaluate sentence importance model with strategy and min_delta search (Single GPU version)")
     parser.add_argument("model_path", type=str, help="Path to the model checkpoint directory")
     parser.add_argument("data_path", type=str, help="Path to the input JSON data file")
     parser.add_argument("--output_dir", type=str, default="./results_search", help="Directory to save results")
     parser.add_argument("--min_delta_min", type=float, default=0.01, help="Minimum value for min_delta search range")
-    parser.add_argument("--min_delta_max", type=float, default=0.35, help="Maximum value for min_delta search range")
-    parser.add_argument("--min_delta_steps", type=int, default=35, help="Number of min_delta values to test")
+    parser.add_argument("--min_delta_max", type=float, default=0.5, help="Maximum value for min_delta search range")
+    parser.add_argument("--min_delta_steps", type=int, default=50, help="Number of min_delta values to test")
     parser.add_argument("--max_length", type=int, default=1930, help="Maximum sequence length for tokenization")
-    parser.add_argument("--batch_size", type=int, default=36, help="Batch size for delta calculation inference")
+    parser.add_argument("--batch_size", type=int, default=48, help="Batch size for delta calculation inference")
     parser.add_argument("--split", type=float, default=0.9)
     parser.add_argument("--strategy_configs_json", type=str, default=None, help="JSON string or path to JSON file with configurations")
     parser.add_argument("--heads", type=int, default=8, help="Number of pooling heads for multi-head attention pooling")
+    parser.add_argument("--labelf", action="store_true")
 
     args = parser.parse_args()
+    if args.labelf:
+        global LABEL
+        LABEL = "label_f"
+        print("Using label_f for hard+soft labels.")
     os.makedirs(args.output_dir, exist_ok=True)
 
     tokenizer_path = args.model_path
@@ -536,7 +485,7 @@ def main():
             print(f"Warning: Error loading strategy_configs_json: {e}. Using default strategy parameters.")
 
     print(f"\nStarting model evaluation with strategy and min_delta search...")
-    print(f"Available strategies: loss_aware, multi_scale, dynamic, hierarchical, adaptive, margin, ensemble, percentile")
+    print(f"Available strategies: loss_aware, dynamic, hierarchical, adaptive, margin, percentile")  # Removed "multi_scale"
     print(f"Min delta range: {args.min_delta_min} to {args.min_delta_max} ({args.min_delta_steps} steps)")
     print(f"Number of pooling heads: {args.heads}")
     
@@ -570,13 +519,4 @@ def main():
         
         
 if __name__ == "__main__":
-    try:
-        if mp.get_start_method(allow_none=True) != 'spawn':
-             mp.set_start_method('spawn', force=True)
-        print("Multiprocessing start method set to 'spawn'.")
-    except RuntimeError as e:
-        print(f"Info: Could not set multiprocessing start method (it might be already set or in an incompatible environment): {e}")
-    except AttributeError:
-        print("Info: mp.get_start_method not available on this platform. Defaulting.")
-
     main()

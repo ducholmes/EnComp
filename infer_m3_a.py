@@ -168,50 +168,6 @@ class MarginBasedStrategy(InferenceStrategy):
         return predictions
 
 
-class EnsembleStrategy(InferenceStrategy):
-    """Ensemble of multiple strategies with majority voting"""
-    
-    def __init__(self, strategies: List[InferenceStrategy] = None):
-        if strategies is None:
-            self.strategies = [
-                AdaptiveThresholdStrategy(min_delta_threshold=0.25, use_gap_detection=True),
-                AdaptiveThresholdStrategy(min_delta_threshold=0.2, use_gap_detection=True),
-                AdaptiveThresholdStrategy(min_delta_threshold=0.15, use_gap_detection=True),
-                AdaptiveThresholdStrategy(min_delta_threshold=0.1, use_gap_detection=True),
-                MarginBasedStrategy(m2=0.3),
-                MarginBasedStrategy(m2=0.2),
-                PercentileStrategy(percentile_threshold=50.0),
-            ]
-        else:
-            self.strategies = strategies
-    
-    def predict_critical_sentences(
-        self, 
-        deltas: Dict[int, float], 
-        min_positive_delta: float = 0.0,
-        **kwargs
-    ) -> List[str]:
-        if not deltas:
-            return []
-        
-        n_sentences = len(deltas)
-        all_predictions = []
-        
-        # Get predictions from all strategies
-        for strategy in self.strategies:
-            preds = strategy.predict_critical_sentences(deltas, min_positive_delta, **kwargs)
-            all_predictions.append(preds)
-        
-        # Majority voting
-        ensemble_predictions = ["no"] * n_sentences
-        for i in range(n_sentences):
-            yes_votes = sum(1 for preds in all_predictions if i < len(preds) and preds[i] == "yes")
-            if yes_votes >= len(self.strategies) / 2:
-                ensemble_predictions[i] = "yes"
-        
-        return ensemble_predictions
-
-
 class PercentileStrategy(InferenceStrategy):
     """Your original percentile-based strategy"""
     
@@ -318,7 +274,7 @@ def run_inference(
         tokenizer: The tokenizer instance
         device: Device to run inference on
         max_length: Maximum sequence length for tokenizer
-        strategy: Strategy to use ('percentile', 'adaptive', 'margin', 'ensemble', 'doc_first')
+        strategy: Strategy to use ('percentile', 'adaptive', 'margin', 'doc_first')
         delta_percentile_threshold: Percentile threshold (for percentile strategy)
         min_positive_delta: Minimum positive delta required
         T_doc: Document-level threshold for doc-first strategy
@@ -354,8 +310,6 @@ def run_inference(
         inference_strategy = AdaptiveThresholdStrategy(**strategy_kwargs)
     elif strategy == "margin":
         inference_strategy = MarginBasedStrategy(**strategy_kwargs)
-    elif strategy == "ensemble":
-        inference_strategy = EnsembleStrategy()
     elif strategy == "logreg":
         if lr_coefs is None:
             raise ValueError("lr_coefs must be provided for logreg strategy")

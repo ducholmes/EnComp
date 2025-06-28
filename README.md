@@ -1,15 +1,5 @@
 # Compressor
 
-some suggestion to change:
-- Try LoRA (done)
-- increase warm up steps more (done)
-- try multi head attention instead simple attention pooling (done)
-- replace sigmoid with Swish activation or GELU. (done)
-- data augmentation while training ?
-- early stoping (eval every 55k sample, instead of after-finish each epoch)
-
-special notes:
-
 I have a problem that can formulate by math.
 
 Let's say I have q=query, full=concatenate ([list of sentences, from s_0 to s_n-1]), s_0 to s_n-1 is these sentences from the full.
@@ -65,17 +55,12 @@ Stage 3 (8+):         m1=0.45, m2=0.35, m3=0.1; alpha=2.0, beta=3.0, gamma=0.5, 
 --------------------------------------------------
 To train with Deberta-V3, we need to upgrade SentencePiece, Transformers and Pytorch=2.6. Attn_implement should be 'eager'
 
---------------------------------------------------
-
-QUERY: `What does the Hacker-Pschorr Brewery have to limit in order to comply with German regulations?`
-
-CONTEXT: ```Hacker-Pschorr is a brewery in Munich, formed in 1972 out of the merger of two breweries, Hacker and Pschorr. Hacker was founded in 1417, 99 years before the enactment of the Reinheitsgebot Purity Law of 1516.\n\nThe Reinheitsgebot (] , literally \"purity order\"), sometimes called the \"German Beer Purity Law\" in English, is the collective name for a series of regulations limiting the ingredients in beer in Germany and the states of the former Holy Roman Empire. The best-known version of the law was adopted in Bavaria in 1516, but similar regulations predate the Bavarian order, and modern regulations also significantly differ from the 1516 Bavarian version.\n\nGesetz über Kapitalanlagegesellschaften (KAGG) — (German for Investment Company Act) — was a set of German regulations for Mutual Funds that was phased out in 2007 and replaced by the German Investment Modernization Act (\"Investement Act\"). An objective of the new Investment Act is to promote Germany as an investment fund market, stemming the erstwhile exodus of German-managed funds that became domiciled in other European havens, namely Luxembourg. BaFin is the regulatory enforcement agency that oversees the German financial industry.\n\nTo comply with the Building Act 1984 and the subsequent statutory instruments known as the Building Regulations, Building regulations approval is required to construct certain structures in England and Wales. Construction projects falling into this category are sometimes referred to as \"notifiable\", however this is different from the \"notification\" (which may also be required under the Construction (Design and Management) Regulations 2015, which seeks to monitor health and safety in construction projects.\n\nComply or explain is a regulatory approach used in the United Kingdom, Germany, the Netherlands and other countries in the field of corporate governance and financial supervision. Rather than setting out binding laws, government regulators (in the UK, the Financial Reporting Council, in Germany, under the Aktiengesetz) set out a code, which listed companies may either comply with, or if they do not comply, explain publicly why they do not. The UK Corporate Governance Code, the German Corporate Governance Code (or Deutscher Corporate Governance Kodex) and the Dutch Corporate Governance Code 'Code Tabaksblat' () use this approach in setting minimum standards for companies in their audit committees, remuneration committees and recommendations for how good companies should divide authority on their boards.\n\nThe Mercedes-Benz \"Kurzhauber\" (short-bonnet) truck is a conventional layout, cab-after-engine truck manufactured from 1959 to 1995. In Germany it is most commonly referred to as the \"Kurzhauber\" (for \"short bonnet\"). The engine intruded into the cabin underneath the windshield, all in the name of making a shorter truck to meet the strict period German regulations on overall length.\n\nCode of Federal Regulations, Title 47, Part 15 (47 CFR 15) is an oft-quoted part of Federal Communications Commission (FCC) rules and regulations regarding unlicensed transmissions. It is a part of Title 47 of the Code of Federal Regulations (CFR), and regulates everything from spurious emissions to unlicensed low-power broadcasting. Nearly every electronics device sold inside the United States radiates unintentional emissions, and must be reviewed to comply with Part 15 before it can be advertised or sold in the US market.```
-
-Instruction: Does this sentence (from the context) `Hacker-Pschorr is a brewery in Munich, formed in 1972 out of the merger of two breweries, Hacker and Pschorr.` contain clue/hint/cue to support to find answer for the query (just partial is also okay)? No need to answer the query.
-
 -------------------------------
 Don't trust LLM 100% for soft label on `no` case! So, join `yes` case from HQA and soft label. 
 Think about the merge & decompose (sentence segmentation) tomorrow for good sentence spliting.
 
 ------------------------------
 If using gemini-2.5 by vertex-ai, we must install gcloud cli and this https://cloud.google.com/vertex-ai/docs/authentication
+
+--------------------------------------------------
+python eval_bert_m3_a.py saved/new_ep3/  hqa/new_train_processed.json --labelf   --strategy_configs_json '{"loss_aware": {"m1": 0.4, "m2": 0.3}}'
