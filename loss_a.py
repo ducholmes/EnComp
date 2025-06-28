@@ -180,7 +180,7 @@ class SentenceImportanceLoss(nn.Module):
                     bce_loss_variants = self.bce_loss(
                         scores_for_removed_sents, 
                         torch.zeros_like(scores_for_removed_sents)
-                    ).sum()
+                    ).mean()
                 
                 example_loss = self.bce_weight * (bce_loss_p0 + bce_loss_variants)
 

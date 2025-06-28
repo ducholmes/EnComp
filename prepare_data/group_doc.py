@@ -14,7 +14,7 @@ def merge_short_samples(samples):
         long_samples = []
         short_samples = []
         for sample in group:
-            if len(sample['sentences']) >= 3:
+            if len(sample['sentences']) >= 4:
                 long_samples.append(sample)
             else:
                 short_samples.append(sample)

@@ -299,11 +299,21 @@ def evaluate_docfirst_strategy_search(
     print(f"Best combination: T_doc={best_t_doc:.2f}, min_delta={best_min_delta:.2f}")
     print(f"Best metrics: F1={best_metrics.get('f1', 0):.4f}, P={best_metrics.get('precision', 0):.4f}, R={best_metrics.get('recall', 0):.4f}, Acc={best_metrics.get('accuracy', 0):.4f}")
 
+    # Add sentence count range analysis using the best parameters
+    sentence_count_ranges = [(1, 2), (3, 10), (11, 20), (21, 40), (41, 60), (61, float('inf'))]
+    performance_by_sentence_count = analyze_performance_by_sentence_count(
+        all_examples_with_deltas=all_examples_with_deltas,
+        best_t_doc=best_t_doc,
+        best_min_delta=best_min_delta,
+        sentence_count_ranges=sentence_count_ranges
+    )
+
     final_results = {
         "best_t_doc": best_t_doc,
         "best_min_delta": best_min_delta,
         "best_metrics": best_metrics,
         "all_combinations_results": all_combinations_results,
+        "performance_by_sentence_count": performance_by_sentence_count,  # Add this line
         "search_parameters": {
             "t_doc_range": t_doc_range,
             "t_doc_step": t_doc_step,
@@ -313,6 +323,102 @@ def evaluate_docfirst_strategy_search(
         }
     }
     return final_results
+
+
+def analyze_performance_by_sentence_count(
+    all_examples_with_deltas: List[Dict[str, Any]],
+    best_t_doc: float,
+    best_min_delta: float,
+    sentence_count_ranges: List[Tuple[int, int]] = [(1, 2), (3, 10), (11, 20), (21, 40), (41, 60), (61, float('inf'))]
+) -> Dict[str, Any]:
+    """
+    Analyze performance of the best strategy across different sentence count ranges.
+    """
+    print("\n--- Analyzing Performance by Sentence Count ---")
+    
+    # Create the best strategy with the optimal parameters
+    base_strategy = AdaptiveThresholdStrategy(
+        min_delta_threshold=best_min_delta, 
+        use_gap_detection=True
+    )
+    inference_strategy = DocFirstInferenceStrategy(
+        base_strategy=base_strategy,
+        tau=1.0,
+        T_doc=best_t_doc,
+    )
+    
+    results_by_range = {}
+    
+    for min_count, max_count in sentence_count_ranges:
+        range_name = f"{min_count}-{max_count if max_count != float('inf') else '+'}"
+        print(f"\nAnalyzing examples with {range_name} sentences...")
+        
+        current_true_labels = []
+        current_predicted_labels = []
+        examples_in_range = 0
+        
+        for example_with_deltas in all_examples_with_deltas:
+            if "error" in example_with_deltas:
+                continue
+                
+            n_sentences = example_with_deltas["n_sentences"]
+            
+            # Skip examples outside the current range
+            if n_sentences < min_count or n_sentences > max_count:
+                continue
+                
+            examples_in_range += 1
+            original_example = example_with_deltas["original_data"]
+            deltas = example_with_deltas["deltas"]
+            p0 = example_with_deltas["p0"]
+            
+            if not deltas and n_sentences > 0:
+                predicted_labels_list = ["no"] * n_sentences
+            elif n_sentences == 0:
+                predicted_labels_list = []
+            else:
+                # Use the best doc-first strategy
+                predicted_labels_list = inference_strategy.predict_critical_sentences(
+                    deltas=deltas, 
+                    p0=p0,
+                    min_positive_delta=best_min_delta
+                )
+            
+            sentences_data = original_example.get("sentences", [])
+            for sent_idx, s_data_original in enumerate(sentences_data):
+                true_label_text = s_data_original.get(LABEL, "no")
+                true_label_int = 1 if true_label_text == "yes" else 0
+                current_true_labels.append(true_label_int)
+
+                pred_label_text = predicted_labels_list[sent_idx] if sent_idx < len(predicted_labels_list) else "no"
+                pred_label_int = 1 if pred_label_text == "yes" else 0
+                current_predicted_labels.append(pred_label_int)
+        
+        # Calculate metrics for current range
+        if not current_true_labels:
+            metrics = {
+                "accuracy": 0.0, 
+                "precision": 0.0, 
+                "recall": 0.0, 
+                "f1": 0.0, 
+                "examples_count": 0,
+                "sentences_count": 0
+            }
+        else:
+            metrics = {
+                "accuracy": accuracy_score(current_true_labels, current_predicted_labels),
+                "precision": precision_score(current_true_labels, current_predicted_labels, zero_division=0),
+                "recall": recall_score(current_true_labels, current_predicted_labels, zero_division=0),
+                "f1": f1_score(current_true_labels, current_predicted_labels, zero_division=0),
+                "examples_count": examples_in_range,
+                "sentences_count": len(current_true_labels)
+            }
+        
+        results_by_range[range_name] = metrics
+        print(f"Examples: {metrics['examples_count']}, Sentences: {metrics['sentences_count']}")
+        print(f"F1: {metrics['f1']:.4f}, P: {metrics['precision']:.4f}, R: {metrics['recall']:.4f}, Acc: {metrics['accuracy']:.4f}")
+    
+    return results_by_range
 
 
 def main():
@@ -412,6 +518,13 @@ def main():
             print(f"Best T_doc: {evaluation_results['best_t_doc']:.2f}")
             print(f"Best min_delta: {evaluation_results['best_min_delta']:.2f}")
             print(f"Best metrics: {evaluation_results['best_metrics']}")
+            
+            # Print the sentence count analysis results
+            print("\n=== Performance Analysis by Sentence Count ===")
+            for range_name, metrics in evaluation_results.get("performance_by_sentence_count", {}).items():
+                print(f"\nSentence Range: {range_name}")
+                print(f"Examples: {metrics.get('examples_count', 0)}, Sentences: {metrics.get('sentences_count', 0)}")
+                print(f"F1: {metrics.get('f1', 0):.4f}, P: {metrics.get('precision', 0):.4f}, R: {metrics.get('recall', 0):.4f}, Acc: {metrics.get('accuracy', 0):.4f}")
         else:
             print("No best combination determined.")
             
