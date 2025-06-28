@@ -209,11 +209,12 @@ def collate_fn_sent_imp(
         # --- Determine which sentences to process for removal based on sampling logic ---
         indices_of_sentences_for_removal = [] # Stores original indices of sentences to be removed
 
-        if n_original_sentences == 0: # Handle case with no sentences
-            pass # No sentences to remove
+        if n_original_sentences == 0:
+            pass
         elif n_original_sentences <= MAX_SENTS_FOR_REMOVAL:
-            # If N <= cap, process all sentences for removal
+            # Take all sentences and shuffle them
             indices_of_sentences_for_removal = list(range(n_original_sentences))
+            rng.shuffle(indices_of_sentences_for_removal)  # Add shuffling here
         else:
             # N > cap, apply sampling logic
             critical_indices = [i for i, label in enumerate(original_labels) if label == 1]
@@ -237,8 +238,11 @@ def collate_fn_sent_imp(
                         # Sample from non-critical to fill remaining slots
                         indices_of_sentences_for_removal.extend(rng.sample(non_critical_indices, remaining_slots))
             
-            # Sort for deterministic behavior if seed is set, though order of removal doesn't strictly affect delta calculation itself
-            indices_of_sentences_for_removal = sorted(list(set(indices_of_sentences_for_removal)))
+            # Remove the final sorting to allow random order
+            # OLD: indices_of_sentences_for_removal = sorted(list(set(indices_of_sentences_for_removal)))
+            # NEW: Just remove duplicates and shuffle
+            indices_of_sentences_for_removal = list(set(indices_of_sentences_for_removal))
+            rng.shuffle(indices_of_sentences_for_removal)  # Add shuffling here
 
         # --- Prepare sequences for tokenization ---
         
