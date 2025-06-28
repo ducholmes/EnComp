@@ -331,6 +331,16 @@ def train(args):
                 if args.saved_models:
                     output_path = os.path.join(args.saved_models, f"epoch_{epoch+1}")
                     os.makedirs(output_path, exist_ok=True)
+                    # Save configuration parameters to a file
+                    conf_file_path = os.path.join(output_path, "conf.txt")
+                    with open(conf_file_path, "w") as conf_file:
+                        conf_file.write(f"margin_m1: {args.margin_m1}\n")
+                        conf_file.write(f"margin_m2: {args.margin_m2}\n")
+                        conf_file.write(f"margin_m3: {args.margin_m3}\n")
+                        conf_file.write(f"alpha: {args.alpha}\n")
+                        conf_file.write(f"beta: {args.beta}\n")
+                        conf_file.write(f"gamma: {args.gamma}\n")
+                        
                     print(f"Validation improved (avg_val_loss: {avg_val_loss:.4f}). Saving model checkpoint to {output_path}")
                     try:
                         # Merge LoRA weights into the base model
@@ -375,12 +385,12 @@ if __name__ == "__main__":
     parser.add_argument("--warmup_steps", type=int, default=200, help="Linear warmup steps.")
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
     parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
-    parser.add_argument("--margin_m1", type=float, default=0.3)
-    parser.add_argument("--margin_m2", type=float, default=0.2)
+    parser.add_argument("--margin_m1", type=float, default=0.35)
+    parser.add_argument("--margin_m2", type=float, default=0.25)
     parser.add_argument("--margin_m3", type=float, default=0.06)
-    parser.add_argument("--alpha", type=float, default=1.2)
-    parser.add_argument("--beta", type=float, default=1.5)
-    parser.add_argument("--gamma", type=float, default=0.8)
+    parser.add_argument("--alpha", type=float, default=1.5)
+    parser.add_argument("--beta", type=float, default=2.0)
+    parser.add_argument("--gamma", type=float, default=1.0)
     parser.add_argument("--labelf", action="store_true")
 
     args = parser.parse_args()

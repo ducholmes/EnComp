@@ -51,7 +51,7 @@ class SentenceImportanceLoss(nn.Module):
         self.gamma = gamma
         self.bce_weight = bce_weight
         self.reduction = reduction
-        self.bce_loss = FocalBCELoss(gamma=2, alpha=0.25, reduction='none')
+        self.bce_loss = nn.BCEWithLogitsLoss(reduction='none')
 
     def forward(
         self,
