@@ -6,10 +6,9 @@ import functools
 from typing import List, Dict, Any
 import random
 
-# Set global seed for reproducibility
-random.seed(42)
-# Create a global RNG with the seed
-rng = random.Random(42)
+SEED_NUM = 24  # Set a fixed seed for reproducibility
+random.seed(SEED_NUM)
+rng = random.Random(SEED_NUM)
 
 # Load SpaCy model for sentence segmentation
 nlp = spacy.load("en_core_web_sm",exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
@@ -113,8 +112,7 @@ def apply_sentence_level_augmentation(context_text: str, removed_indices: set,
                         available_noncrit = [i for i in range(len(original_labels)) 
                                            if original_labels[i] == 0 and i not in removed_indices and i not in additional_removals]
                         if available_noncrit:
-                            num_to_remove = rng.choice([1, 2]) if len(available_noncrit) >= 2 else 1
-                            to_remove = rng.sample(available_noncrit, min(num_to_remove, len(available_noncrit)))
+                            to_remove = rng.sample(available_noncrit, min(1, len(available_noncrit)))
                             additional_removals.update(to_remove)
                 else:
                     # When dropping non-critical, small chance to drop 1 random non-critical
