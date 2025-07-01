@@ -33,11 +33,11 @@ class SentenceImportanceLoss(nn.Module):
         self,
         m1: float = 0.5,
         m2: float = 0.2,
-        m3: float = 0.05,
+        m3: float = 0.02,
         alpha: float = 1.0,
-        beta: float = 1.0,
+        beta: float = 0.0,
         gamma: float = 1.0,
-        bce_weight: float = 0.8,
+        bce_weight: float = 1.0,
         reduction: str = "mean",
     ):
         super().__init__()
@@ -51,7 +51,8 @@ class SentenceImportanceLoss(nn.Module):
         self.gamma = gamma
         self.bce_weight = bce_weight
         self.reduction = reduction
-        self.bce_loss = nn.BCEWithLogitsLoss(reduction='none')
+        pos_weight = torch.tensor([5.0], device="cuda")
+        self.bce_loss = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
 
     def forward(
         self,
@@ -166,24 +167,27 @@ class SentenceImportanceLoss(nn.Module):
                 example_loss = ranking_loss + self.bce_weight * bce_loss_p0
 
             else:
-                # 'No' document: Only BCE losses, push all scores toward 0
-                
+                # 'No' document: BCE losses + L_noncrit to enforce similarity
                 # BCE loss for p0 (should be low for unanswerable documents)
                 bce_loss_p0 = self.bce_loss(p0_tensor, torch.zeros_like(p0_tensor))
                 
-                # BCE losses for all removal variants (should also be low)
+                # Initialize other loss components
+                bce_loss_variants = torch.tensor(0.0, device=device)
+                l_noncrit_no_doc = torch.tensor(0.0, device=device)
+
                 processed_sentence_scores_mask = ex_ctx_indices > 0
-                bce_loss_variants = torch.tensor(0.0, device=device, requires_grad=p0_tensor.requires_grad)
-                
                 if processed_sentence_scores_mask.any():
                     scores_for_removed_sents = ex_outputs[processed_sentence_scores_mask]
                     bce_loss_variants = self.bce_loss(
                         scores_for_removed_sents, 
                         torch.zeros_like(scores_for_removed_sents)
                     ).mean()
+                    
+                    # For "no" docs, we want all p_k to be similar to p0, so delta ≈ 0
+                    deltas_no_doc = p0_tensor - scores_for_removed_sents
+                    l_noncrit_no_doc = (torch.relu(deltas_no_doc + self.m3) + torch.relu(-deltas_no_doc - self.m3)).sum()
                 
-                example_loss = self.bce_weight * (bce_loss_p0 + bce_loss_variants)
-
+                example_loss = self.bce_weight * (bce_loss_p0 + bce_loss_variants) + self.gamma * l_noncrit_no_doc
             per_example_losses.append(example_loss)
 
         if not per_example_losses:
@@ -214,9 +218,9 @@ if __name__ == "__main__":
     
     # Test Case 2: 'No' document (no critical sentences)
     mock_outputs_no = torch.tensor([
-        0.4,  # p0 (full context)
-        0.35, # p_s0_removed
-        0.38  # p_s1_removed
+        -2.0,  # p0 (full context) - low logit
+        -1.5,  # p_s0_removed - slightly higher (bad, should be penalized)
+        -2.1   # p_s1_removed - similar to p0 (good)
     ]).float().requires_grad_(True)
     
     mock_origin_ids_no = torch.tensor([1, 1, 1])

@@ -6,7 +6,7 @@ import functools
 from typing import List, Dict, Any
 import random
 
-SEED_NUM = 24  # Set a fixed seed for reproducibility
+SEED_NUM = 42  # Set a fixed seed for reproducibility
 random.seed(SEED_NUM)
 rng = random.Random(SEED_NUM)
 

@@ -387,9 +387,9 @@ if __name__ == "__main__":
     parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
     parser.add_argument("--margin_m1", type=float, default=0.35)
     parser.add_argument("--margin_m2", type=float, default=0.25)
-    parser.add_argument("--margin_m3", type=float, default=0.06)
+    parser.add_argument("--margin_m3", type=float, default=0.02)
     parser.add_argument("--alpha", type=float, default=1.5)
-    parser.add_argument("--beta", type=float, default=2.0)
+    parser.add_argument("--beta", type=float, default=0)
     parser.add_argument("--gamma", type=float, default=1.0)
     parser.add_argument("--labelf", action="store_true")
 
