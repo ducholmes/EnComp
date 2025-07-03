@@ -20,7 +20,7 @@ os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 from data_load import SentImpSet, collate_fn_sent_imp
 from loss import SentenceImportanceLoss
 from old.model import TextProbNet
-from utils import detect_sent_bound
+from old.utils import detect_sent_bound
 
 
 def train(args):
