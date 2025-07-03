@@ -7,7 +7,8 @@ from typing import Dict, Any, List, Tuple, Optional
 import numpy as np
 import os, sys
 import argparse
-import time  # Add time module import
+import time
+import pickle
 from sklearn.metrics import (
     accuracy_score,
     precision_score,
@@ -57,6 +58,37 @@ def get_strategy_instance(strategy_name: str, strategy_specific_kwargs: Optional
     
     else:
         raise ValueError(f"Unknown strategy: {strategy_name}")
+
+def load_deltas_from_pickle(pickle_path: str) -> List[Dict[str, Any]]:
+    """
+    Load pre-computed deltas from a pickle file.
+    """
+    print(f"Loading pre-computed deltas from: {pickle_path}")
+    try:
+        with open(pickle_path, 'rb') as f:
+            deltas_data = pickle.load(f)
+        print(f"Successfully loaded {len(deltas_data)} examples with pre-computed deltas")
+        return deltas_data
+    except FileNotFoundError:
+        print(f"Error: Pickle file not found at {pickle_path}")
+        raise
+    except Exception as e:
+        print(f"Error loading pickle file: {e}")
+        raise
+
+def save_deltas_to_pickle(deltas_data: List[Dict[str, Any]], pickle_path: str) -> None:
+    """
+    Save computed deltas to a pickle file for future reuse.
+    """
+    print(f"Saving deltas to pickle file: {pickle_path}")
+    try:
+        os.makedirs(os.path.dirname(pickle_path), exist_ok=True)
+        with open(pickle_path, 'wb') as f:
+            pickle.dump(deltas_data, f)
+        print(f"Successfully saved deltas for {len(deltas_data)} examples")
+    except Exception as e:
+        print(f"Error saving pickle file: {e}")
+        raise
 
 def calculate_deltas_for_data(
     data: List[Dict[str, Any]],
@@ -196,53 +228,16 @@ def calculate_deltas_for_data(
 
 
 def evaluate_model_strategy_search(
-    test_data: List[Dict[str, Any]],
-    model_class: nn.Module,
-    model_path: str,
-    tokenizer: AutoTokenizer,
-    max_length: int = 512,
+    all_examples_with_deltas: List[Dict[str, Any]],
     min_delta_range: Tuple[float, float] = (0.01, 0.35),
     min_delta_steps: int = 10,
-    batch_size: int = 4,
     strategy_configs: Optional[Dict[str, Dict]] = None,
-    num_pooling_heads: int = 8,
 ) -> Dict[str, Any]:
     """
-    Evaluate the model by first calculating all deltas, then searching for the best
+    Evaluate strategies using pre-computed deltas by searching for the best
     inference strategy and min_delta combination among predefined options from both modules.
     """
-    all_examples_with_deltas: List[Dict[str, Any]] = []
     strategy_configs = strategy_configs or {}
-
-    # Load model
-    print(f"Loading model from: {model_path}")
-    try:
-        model = model_class.from_pretrained(model_path, num_pooling_heads=num_pooling_heads)
-        model_arch_name = model.__class__.__name__
-        print(f"Model loaded successfully: {model_arch_name} with {num_pooling_heads} pooling heads")
-    except Exception as e:
-        print(f"Error: Could not load model from {model_path}. {e}")
-        raise e
-
-    # Determine device
-    if torch.cuda.is_available():
-        device = torch.device("cuda:0")
-        print("Using GPU: cuda:0")
-    else:
-        device = torch.device("cpu")
-        print("Using CPU")
-
-    # Delta calculation phase
-    print("\n--- Starting Delta Calculation ---")
-    all_examples_with_deltas = calculate_deltas_for_data(
-        test_data, model, tokenizer, device, max_length, batch_size, model_arch_name
-    )
-    
-    # Clean up model after delta calculation
-    del model
-    if torch.cuda.is_available(): 
-        torch.cuda.empty_cache()
-    print("Delta calculation complete.")
 
     # Strategy and Min Delta Search Phase
     print("\n--- Starting Strategy and Min Delta Search ---")
@@ -250,9 +245,9 @@ def evaluate_model_strategy_search(
     # Define all strategies to test from both modules
     strategies_to_evaluate = [
         # From infer_m3_b.py
-        "loss_aware", "dynamic", "hierarchical",  # Removed "multi_scale"
+        "loss_aware", "dynamic", "hierarchical",
         # From infer_m3_a.py  
-        "adaptive", "margin", "percentile"
+        "adaptive", "margin",
     ]
     
     # Generate min_delta values to test
@@ -411,12 +406,24 @@ def evaluate_model_strategy_search(
 
 def main():
     parser = argparse.ArgumentParser(description="Evaluate sentence importance model with strategy and min_delta search (Single GPU version)")
-    parser.add_argument("model_path", type=str, help="Path to the model checkpoint directory")
-    parser.add_argument("data_path", type=str, help="Path to the input JSON data file")
+    
+    # Model and data paths (either use these or pickle file)
+    parser.add_argument("--model_path", type=str, help="Path to the model checkpoint directory")
+    parser.add_argument("--data_path", type=str, help="Path to the input JSON data file")
+    
+    # Pickle file option (alternative to model_path + data_path)
+    parser.add_argument("--pickle_path", type=str, help="Path to pickle file with pre-computed deltas")
+    
+    # Output and pickle save options
     parser.add_argument("--output_dir", type=str, default="./results_search", help="Directory to save results")
+    parser.add_argument("--save_pickle", type=str, help="Path to save computed deltas as pickle file")
+    
+    # Search parameters
     parser.add_argument("--min_delta_min", type=float, default=0.01, help="Minimum value for min_delta search range")
-    parser.add_argument("--min_delta_max", type=float, default=0.5, help="Maximum value for min_delta search range")
-    parser.add_argument("--min_delta_steps", type=int, default=50, help="Number of min_delta values to test")
+    parser.add_argument("--min_delta_max", type=float, default=0.55, help="Maximum value for min_delta search range")
+    parser.add_argument("--min_delta_steps", type=int, default=55, help="Number of min_delta values to test")
+    
+    # Model parameters
     parser.add_argument("--max_length", type=int, default=1930, help="Maximum sequence length for tokenization")
     parser.add_argument("--batch_size", type=int, default=48, help="Batch size for delta calculation inference")
     parser.add_argument("--split", type=float, default=0.9)
@@ -425,51 +432,22 @@ def main():
     parser.add_argument("--labelf", action="store_true")
 
     args = parser.parse_args()
+    
+    # Validate input arguments
+    if not args.pickle_path and (not args.model_path or not args.data_path):
+        parser.error("Either --pickle_path OR both --model_path and --data_path must be provided")
+    
+    if args.pickle_path and (args.model_path or args.data_path):
+        print("Warning: Both pickle_path and model_path/data_path provided. Using pickle_path and ignoring model inference.")
+    
     if args.labelf:
         global LABEL
         LABEL = "label_f"
         print("Using label_f for hard+soft labels.")
+    
     os.makedirs(args.output_dir, exist_ok=True)
 
-    tokenizer_path = args.model_path
-    print(f"Loading tokenizer from: {tokenizer_path}")
-    try:
-        config_path = os.path.join(args.model_path, "custom_config.json")
-        with open(config_path, "r") as f:
-            model_config = json.load(f)
-        base_model_name = model_config["model_name"]
-
-        if "deberta" in base_model_name.lower():
-            tokenizer = AutoTokenizer.from_pretrained(base_model_name, use_fast=False)
-        else:
-            tokenizer = AutoTokenizer.from_pretrained(base_model_name)
-    except Exception as e:
-        print(f"Error loading tokenizer: {e}. Ensure tokenizer files are present and config is correct.")
-        return
-
-    print(f"Loading data from: {args.data_path}")
-    try:
-        with open(args.data_path, "r", encoding="utf-8") as f:
-            raw_data = json.load(f)
-    except FileNotFoundError:
-        print(f"Error: Data file not found at {args.data_path}")
-        return
-    except json.JSONDecodeError:
-        print(f"Error: Could not decode JSON from {args.data_path}")
-        return
-
-    if not isinstance(raw_data, list) or not raw_data:
-        print("Error: Data should be a non-empty list of examples.")
-        return
-
-    split_idx = int(len(raw_data) * args.split)
-    test_data = raw_data[split_idx:] 
-    if not test_data:
-        print("Error: Test data is empty after split/load.")
-        return
-    
-    print(f"Number of test examples: {len(test_data)}")
-
+    # Load strategy configurations
     strategy_configs = None
     if args.strategy_configs_json:
         try:
@@ -484,24 +462,103 @@ def main():
         except Exception as e:
             print(f"Warning: Error loading strategy_configs_json: {e}. Using default strategy parameters.")
 
-    print(f"\nStarting model evaluation with strategy and min_delta search...")
-    print(f"Available strategies: loss_aware, dynamic, hierarchical, adaptive, margin, percentile")  # Removed "multi_scale"
+    # Path 1: Load pre-computed deltas from pickle file
+    if args.pickle_path:
+        print("=== Using Pre-computed Deltas from Pickle File ===")
+        all_examples_with_deltas = load_deltas_from_pickle(args.pickle_path)
+        
+    # Path 2: Compute deltas from model and data
+    else:
+        print("=== Computing Deltas from Model and Data ===")
+        
+        # Load tokenizer
+        tokenizer_path = args.model_path
+        print(f"Loading tokenizer from: {tokenizer_path}")
+        try:
+            config_path = os.path.join(args.model_path, "custom_config.json")
+            with open(config_path, "r") as f:
+                model_config = json.load(f)
+            base_model_name = model_config["model_name"]
+
+            if "deberta" in base_model_name.lower():
+                tokenizer = AutoTokenizer.from_pretrained(base_model_name, use_fast=False)
+            else:
+                tokenizer = AutoTokenizer.from_pretrained(base_model_name)
+        except Exception as e:
+            print(f"Error loading tokenizer: {e}. Ensure tokenizer files are present and config is correct.")
+            return
+
+        # Load data
+        print(f"Loading data from: {args.data_path}")
+        try:
+            with open(args.data_path, "r", encoding="utf-8") as f:
+                raw_data = json.load(f)
+        except FileNotFoundError:
+            print(f"Error: Data file not found at {args.data_path}")
+            return
+        except json.JSONDecodeError:
+            print(f"Error: Could not decode JSON from {args.data_path}")
+            return
+
+        if not isinstance(raw_data, list) or not raw_data:
+            print("Error: Data should be a non-empty list of examples.")
+            return
+
+        split_idx = int(len(raw_data) * args.split)
+        test_data = raw_data[split_idx:] 
+        if not test_data:
+            print("Error: Test data is empty after split/load.")
+            return
+        
+        print(f"Number of test examples: {len(test_data)}")
+
+        # Load model
+        print(f"Loading model from: {args.model_path}")
+        try:
+            model = TextProbNet.from_pretrained(args.model_path, num_pooling_heads=args.heads)
+            model_arch_name = model.__class__.__name__
+            print(f"Model loaded successfully: {model_arch_name} with {args.heads} pooling heads")
+        except Exception as e:
+            print(f"Error: Could not load model from {args.model_path}. {e}")
+            raise e
+
+        # Determine device
+        if torch.cuda.is_available():
+            device = torch.device("cuda:0")
+            print("Using GPU: cuda:0")
+        else:
+            device = torch.device("cpu")
+            print("Using CPU")
+
+        # Delta calculation phase
+        print("\n--- Starting Delta Calculation ---")
+        all_examples_with_deltas = calculate_deltas_for_data(
+            test_data, model, tokenizer, device, args.max_length, args.batch_size, model_arch_name
+        )
+        
+        # Clean up model after delta calculation
+        del model
+        if torch.cuda.is_available(): 
+            torch.cuda.empty_cache()
+        print("Delta calculation complete.")
+        
+        # Save deltas to pickle file if requested
+        if args.save_pickle:
+            save_deltas_to_pickle(all_examples_with_deltas, args.save_pickle)
+
+    # Strategy evaluation phase (common for both paths)
+    print(f"\nStarting strategy and min_delta search...")
+    print(f"Available strategies: loss_aware, dynamic, hierarchical, adaptive, margin, percentile")
     print(f"Min delta range: {args.min_delta_min} to {args.min_delta_max} ({args.min_delta_steps} steps)")
-    print(f"Number of pooling heads: {args.heads}")
     
     evaluation_results = evaluate_model_strategy_search(
-        test_data=test_data,
-        model_class=TextProbNet, 
-        model_path=args.model_path,
-        tokenizer=tokenizer,
-        max_length=args.max_length,
+        all_examples_with_deltas=all_examples_with_deltas,
         min_delta_range=(args.min_delta_min, args.min_delta_max),
         min_delta_steps=args.min_delta_steps,
-        batch_size=args.batch_size,
-        strategy_configs=strategy_configs,
-        num_pooling_heads=args.heads
+        strategy_configs=strategy_configs
     )
 
+    # Save results
     metrics_path = os.path.join(args.output_dir, "strategy_min_delta_search_results.json")
     try:
         with open(metrics_path, "w", encoding="utf-8") as f:

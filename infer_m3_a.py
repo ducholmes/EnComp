@@ -223,6 +223,7 @@ class DocFirstInferenceStrategy(InferenceStrategy):
         base_strategy: 'InferenceStrategy',
         T_doc: float = 0.5,        # The primary sigmoid threshold for p0
         T_rescue_delta: float = 0.25, # The delta value that triggers the rescue clause
+        hard_gate: bool = True,
     ):
         """
         Args:
@@ -233,6 +234,7 @@ class DocFirstInferenceStrategy(InferenceStrategy):
         self.base_strategy = base_strategy
         self.T_doc = T_doc
         self.T_rescue_delta = T_rescue_delta
+        self.hard_gate = hard_gate
 
     @staticmethod
     def _sigmoid(x: float) -> float:
@@ -253,6 +255,8 @@ class DocFirstInferenceStrategy(InferenceStrategy):
         
         # Condition 1: Is the document score high enough?
         doc_score_is_high = self._sigmoid(p0) >= self.T_doc
+        if not doc_score_is_high and self.hard_gate:
+            return ["no"] * n
         
         # Condition 2 (Rescue): Is there at least one very strong sentence signal?
         max_delta = max(deltas.values())

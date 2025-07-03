@@ -17,7 +17,7 @@ from sklearn.metrics import (
 from tqdm import tqdm
 from model3 import TextProbNet
 
-# Import only doc-first strategy from infer_m3_a
+# Import only doc-first strategy from infer_m3_a. This is for DocFirst with 2 gate. Might have better recall.
 from infer_m3_a import DocFirstInferenceStrategy, AdaptiveThresholdStrategy
 LABEL = "label"
 
@@ -220,14 +220,12 @@ def evaluate_docfirst_strategy_search(
                 print(f"\n[{combination_count}/{total_combinations}] Evaluating T_doc={t_doc:.2f}, min_delta={min_delta:.2f}, T_rescue_delta={t_rescue_delta:.2f}")
                 
                 # Create doc-first strategy with current parameters
-                base_strategy = AdaptiveThresholdStrategy(
-                    min_delta_threshold=min_delta, 
-                    use_gap_detection=True
-                )
+                base_strategy = AdaptiveThresholdStrategy(min_delta_threshold=min_delta)
                 inference_strategy = DocFirstInferenceStrategy(
                     base_strategy=base_strategy,
                     T_doc=t_doc,
                     T_rescue_delta=t_rescue_delta,
+                    hard_gate=False
                 )
                 
                 current_true_labels = []
@@ -351,14 +349,12 @@ def analyze_performance_by_sentence_count(
     print("\n--- Analyzing Performance by Sentence Count ---")
     
     # Create the best strategy with the optimal parameters
-    base_strategy = AdaptiveThresholdStrategy(
-        min_delta_threshold=best_min_delta, 
-        use_gap_detection=True
-    )
+    base_strategy = AdaptiveThresholdStrategy(min_delta_threshold=best_min_delta)
     inference_strategy = DocFirstInferenceStrategy(
         base_strategy=base_strategy,
         T_doc=best_t_doc,
         T_rescue_delta=best_t_rescue_delta,
+        hard_gate=False
     )
     
     results_by_range = {}
@@ -451,10 +447,10 @@ def main():
     parser.add_argument("--t_doc_max", type=float, default=0.6, help="Maximum value for T_doc search range")
     parser.add_argument("--t_doc_step", type=float, default=0.01, help="Step size for T_doc search")
     parser.add_argument("--min_delta_min", type=float, default=0.01, help="Minimum value for min_delta search range")
-    parser.add_argument("--min_delta_max", type=float, default=0.5, help="Maximum value for min_delta search range")
+    parser.add_argument("--min_delta_max", type=float, default=0.25, help="Maximum value for min_delta search range")
     parser.add_argument("--min_delta_step", type=float, default=0.01, help="Step size for min_delta search")
-    parser.add_argument("--t_rescue_delta_min", type=float, default=0.05, help="Minimum value for T_rescue_delta search range")
-    parser.add_argument("--t_rescue_delta_max", type=float, default=0.35, help="Maximum value for T_rescue_delta search range")
+    parser.add_argument("--t_rescue_delta_min", type=float, default=0.15, help="Minimum value for T_rescue_delta search range")
+    parser.add_argument("--t_rescue_delta_max", type=float, default=0.4, help="Maximum value for T_rescue_delta search range")
     parser.add_argument("--t_rescue_delta_step", type=float, default=0.05, help="Step size for T_rescue_delta search")
     parser.add_argument("--max_length", type=int, default=1930, help="Maximum sequence length for tokenization")
     parser.add_argument("--batch_size", type=int, default=48, help="Batch size for delta calculation inference")
@@ -586,7 +582,7 @@ def main():
     )
 
     # --- Save Results ---
-    metrics_path = os.path.join(args.output_dir, "docfirst_hyperparameter_search_results.json")
+    metrics_path = os.path.join(args.output_dir, "docfirst_search_results.json")
     try:
         with open(metrics_path, "w", encoding="utf-8") as f:
             json.dump(evaluation_results, f, indent=2)
