@@ -48,11 +48,6 @@ After that, I got suggestion to use regularization, you can check the attached l
 Please consider everything carefully and suggest me next move to mitigate the problem with "None of the sentences in a given full_context has any clue (fully or partial cue or hint to support/help to answer the query)" and improve the F1.
 
 --------------------------------------------------
-Stage 1 (epochs 1-3): m1=0.3,  m2=0.2, m3=0.06; alpha=1.5, beta=2.5, gamma=0.4, delta_weight=1.0; m4 = 0.25
-Stage 2 (epochs 4-8): m1=0.4,  m2=0.3, m3=0.08; alpha=2.0, beta=3.0, gamma=0.5, delta_weight=1.2
-Stage 3 (8+):         m1=0.45, m2=0.35, m3=0.1; alpha=2.0, beta=3.0, gamma=0.5, delta_weight=1.2
-
---------------------------------------------------
 To train with Deberta-V3, we need to upgrade SentencePiece, Transformers and Pytorch=2.6. Attn_implement should be 'eager'
 
 -------------------------------
@@ -64,3 +59,12 @@ If using gemini-2.5 by vertex-ai, we must install gcloud cli and this https://cl
 
 --------------------------------------------------
 python eval_bert_m3_a.py saved/new_ep3/  hqa/new_train_processed.json --labelf   --strategy_configs_json '{"loss_aware": {"m1": 0.4, "m2": 0.3}}'
+--------------------------------------------------
+NOTICE:
+- the new DocFirstInferenceStrategy gave a good recall than before!
+
+TODO: 
+- [x] Revise the eval script to saved down the model output (p scores) to file (either run directly or load p score from file)
+- [x] Also in the same eval script, at the same time for another report, find the special best which having best avg(F1, Recall).
+- [x] Tune the `T_rescue_delta` which is from the new DocFirstInferenceStrategy with given p score list from saved pickle files
+- [ ] Review the AdaptiveThresholdStrategy by the discussion of: "is clever, but finding the "largest gap" can be sensitive to outliers." Let see exactly what AdaptiveThresholdStrategy do, sort the delta and find the gap or what.

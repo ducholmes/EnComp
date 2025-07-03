@@ -210,20 +210,29 @@ class PercentileStrategy(InferenceStrategy):
 # Two‑stage document‑first strategy                                           #
 ###############################################################################
 class DocFirstInferenceStrategy(InferenceStrategy):
-    """Stage‑1: decide if doc contains *any* support.
-
-    If yes → Stage‑2 sentence classifier (delegate strategy).
     """
+    A hybrid two-stage strategy.
 
+    Stage 1: Checks if the document is likely answerable based on its overall score (p0).
+    Rescue Clause: If the document score is low, it checks for a "rescue signal" - 
+                   an exceptionally high delta that suggests a critical sentence exists anyway.
+    Stage 2: If either check passes, it delegates to a base strategy for sentence classification.
+    """
     def __init__(
         self,
-        base_strategy: InferenceStrategy,
-        tau: float = 1.0,
-        T_doc: float = 0.5,
+        base_strategy: 'InferenceStrategy',
+        T_doc: float = 0.5,        # The primary sigmoid threshold for p0
+        T_rescue_delta: float = 0.25, # The delta value that triggers the rescue clause
     ):
+        """
+        Args:
+            base_strategy: The sentence-level classification strategy (e.g., AdaptiveThresholdStrategy).
+            T_doc: The sigmoid probability threshold to consider a document answerable.
+            T_rescue_delta: If any single delta is above this value, we run Stage 2 even if p0 is low.
+        """
         self.base_strategy = base_strategy
-        self.tau = tau
-        self.T_doc = T_doc  # sigmoid threshold on p0
+        self.T_doc = T_doc
+        self.T_rescue_delta = T_rescue_delta
 
     @staticmethod
     def _sigmoid(x: float) -> float:
@@ -237,14 +246,26 @@ class DocFirstInferenceStrategy(InferenceStrategy):
         **kwargs,
     ) -> List[str]:
         n = len(deltas)
-        # --- Stage‑1: document‑level check ---------------------------------- #
-        if self._sigmoid(p0) < self.T_doc:
+        if not deltas:
             return ["no"] * n
 
-        # --- Stage‑2: per‑sentence classification --------------------------- #
-        scaled = {i: d / self.tau for i, d in deltas.items()}
+        # --- Stage 1 & Rescue Clause -------------------------------------- #
+        
+        # Condition 1: Is the document score high enough?
+        doc_score_is_high = self._sigmoid(p0) >= self.T_doc
+        
+        # Condition 2 (Rescue): Is there at least one very strong sentence signal?
+        max_delta = max(deltas.values())
+        has_strong_delta_signal = max_delta >= self.T_rescue_delta
+
+        # If the doc score is too low AND there's no strong delta to rescue it, exit.
+        if not doc_score_is_high and not has_strong_delta_signal:
+            return ["no"] * n
+
+        # --- Stage 2: Per-sentence classification --------------------------- #
+        # Proceed if either condition was met.
         return self.base_strategy.predict_critical_sentences(
-            scaled, min_positive_delta=min_positive_delta, **kwargs
+            deltas, min_positive_delta=min_positive_delta, **kwargs
         )
 
 
@@ -259,7 +280,6 @@ def run_inference(
     min_positive_delta: float = 0.0,
     # Document‑level params for doc-first strategy
     T_doc: float = 0.5,
-    tau: float = 1.0,
     # Sentence strategy params for doc-first
     sent_strategy: str = "adaptive",  # Changed default from "fixed" to "adaptive"
     lr_coefs: Optional[np.ndarray] = None,
@@ -278,7 +298,6 @@ def run_inference(
         delta_percentile_threshold: Percentile threshold (for percentile strategy)
         min_positive_delta: Minimum positive delta required
         T_doc: Document-level threshold for doc-first strategy
-        tau: Scaling factor for doc-first strategy
         sent_strategy: Sentence-level strategy for doc-first ("adaptive" or "logreg")
         lr_coefs: Coefficients for logistic regression sentence strategy
         **strategy_kwargs: Additional parameters for specific strategies
@@ -301,7 +320,6 @@ def run_inference(
         
         inference_strategy = DocFirstInferenceStrategy(
             base_strategy=base_strat,
-            tau=tau,
             T_doc=T_doc,
         )
     elif strategy == "percentile":
@@ -494,7 +512,6 @@ def run_logreg(
 def run_doc_first_inference(
     data_examples, model, tokenizer, device, max_length,
     T_doc: float = 0.5,
-    tau: float = 1.0,
     sent_strategy: str = "adaptive",
     lr_coefs: Optional[np.ndarray] = None,
     **kwargs,
@@ -504,7 +521,6 @@ def run_doc_first_inference(
         data_examples, model, tokenizer, device, max_length,
         strategy="doc_first",
         T_doc=T_doc,
-        tau=tau,
         sent_strategy=sent_strategy,
         lr_coefs=lr_coefs,
         **kwargs
@@ -534,7 +550,7 @@ results = run_inference(data_examples, model, tokenizer, device, max_length,
 
 # Use document-first two-stage strategy
 results = run_inference(data_examples, model, tokenizer, device, max_length, 
-                       strategy="doc_first", T_doc=0.5, tau=1.0, sent_strategy="adaptive")
+                       strategy="doc_first", T_doc=0.5, sent_strategy="adaptive")
 
 # Or use convenience functions
 results = run_adaptive_inference(data_examples, model, tokenizer, device, max_length)
