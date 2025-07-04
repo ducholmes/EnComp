@@ -16,34 +16,27 @@ from sklearn.metrics import (
     f1_score,
 )
 
-# Import strategies from both inference modules
+# Import only the needed strategies
 from infer_m3_b import (
-    LossAwareStrategy, 
-    MultiScaleStrategy,  # Keep import for compatibility
     DynamicThresholdStrategy, 
-    HierarchicalStrategy, 
+    HierarchicalStrategy,
     BaseInferenceStrategy
 )
 from infer_m3_a import (
     AdaptiveThresholdStrategy,
     MarginBasedStrategy,
-    PercentileStrategy,
     InferenceStrategy
 )
 from tqdm import tqdm
 from model3 import TextProbNet
 LABEL = "label"
 
-# Helper function to get strategy instances from both modules
+# Helper function to get strategy instances (only for the four strategies)
 def get_strategy_instance(strategy_name: str, strategy_specific_kwargs: Optional[Dict] = None) -> Any:
     strategy_specific_kwargs = strategy_specific_kwargs or {}
     
     # Strategies from infer_m3_b.py
-    if strategy_name == "loss_aware":
-        return LossAwareStrategy(**strategy_specific_kwargs)
-    elif strategy_name == "multi_scale":
-        return MultiScaleStrategy(**strategy_specific_kwargs)  # Keep for compatibility
-    elif strategy_name == "dynamic":
+    if strategy_name == "dynamic":
         return DynamicThresholdStrategy(**strategy_specific_kwargs)
     elif strategy_name == "hierarchical":
         return HierarchicalStrategy(**strategy_specific_kwargs)
@@ -53,8 +46,6 @@ def get_strategy_instance(strategy_name: str, strategy_specific_kwargs: Optional
         return AdaptiveThresholdStrategy(**strategy_specific_kwargs)
     elif strategy_name == "margin":
         return MarginBasedStrategy(**strategy_specific_kwargs)
-    elif strategy_name == "percentile":
-        return PercentileStrategy(**strategy_specific_kwargs)
     
     else:
         raise ValueError(f"Unknown strategy: {strategy_name}")
@@ -242,10 +233,10 @@ def evaluate_model_strategy_search(
     # Strategy and Min Delta Search Phase
     print("\n--- Starting Strategy and Min Delta Search ---")
     
-    # Define all strategies to test from both modules
+    # Only include the four specified strategies
     strategies_to_evaluate = [
         # From infer_m3_b.py
-        "loss_aware", "dynamic", "hierarchical",
+        "dynamic", "hierarchical",
         # From infer_m3_a.py  
         "adaptive", "margin",
     ]
@@ -419,9 +410,9 @@ def main():
     parser.add_argument("--save_pickle", type=str, help="Path to save computed deltas as pickle file")
     
     # Search parameters
-    parser.add_argument("--min_delta_min", type=float, default=0.01, help="Minimum value for min_delta search range")
-    parser.add_argument("--min_delta_max", type=float, default=0.55, help="Maximum value for min_delta search range")
-    parser.add_argument("--min_delta_steps", type=int, default=55, help="Number of min_delta values to test")
+    parser.add_argument("--min_delta_min", type=float, default=0.001, help="Minimum value for min_delta search range")
+    parser.add_argument("--min_delta_max", type=float, default=0.030, help="Maximum value for min_delta search range")
+    parser.add_argument("--min_delta_steps", type=int, default=30, help="Number of min_delta values to test")
     
     # Model parameters
     parser.add_argument("--max_length", type=int, default=1930, help="Maximum sequence length for tokenization")
@@ -548,7 +539,7 @@ def main():
 
     # Strategy evaluation phase (common for both paths)
     print(f"\nStarting strategy and min_delta search...")
-    print(f"Available strategies: loss_aware, dynamic, hierarchical, adaptive, margin, percentile")
+    print(f"Available strategies: dynamic, hierarchical, adaptive, margin")
     print(f"Min delta range: {args.min_delta_min} to {args.min_delta_max} ({args.min_delta_steps} steps)")
     
     evaluation_results = evaluate_model_strategy_search(

@@ -167,45 +167,6 @@ class MarginBasedStrategy(InferenceStrategy):
         
         return predictions
 
-
-class PercentileStrategy(InferenceStrategy):
-    """Your original percentile-based strategy"""
-    
-    def __init__(self, percentile_threshold: float = 90.0):
-        self.percentile_threshold = percentile_threshold
-    
-    def predict_critical_sentences(
-        self, 
-        deltas: Dict[int, float], 
-        min_positive_delta: float = 0.0,
-        **kwargs
-    ) -> List[str]:
-        if not deltas:
-            return []
-        
-        n_sentences = len(deltas)
-        delta_values = list(deltas.values())
-        predictions = ["no"] * n_sentences
-        
-        # Filter positive deltas
-        positive_deltas = [d for d in delta_values if d > min_positive_delta]
-        if not positive_deltas:
-            return predictions
-        
-        # Calculate threshold based on percentile of positive deltas
-        threshold = max(
-            np.percentile(positive_deltas, self.percentile_threshold),
-            min_positive_delta,
-        )
-        
-        # Apply threshold
-        for i, delta in deltas.items():
-            if delta >= threshold and delta > min_positive_delta:
-                predictions[i] = "yes"
-        
-        return predictions
-
-
 ###############################################################################
 # Two‑stage document‑first strategy                                           #
 ###############################################################################
@@ -326,8 +287,6 @@ def run_inference(
             base_strategy=base_strat,
             T_doc=T_doc,
         )
-    elif strategy == "percentile":
-        inference_strategy = PercentileStrategy(delta_percentile_threshold)
     elif strategy == "adaptive":
         inference_strategy = AdaptiveThresholdStrategy(**strategy_kwargs)
     elif strategy == "margin":
@@ -490,15 +449,6 @@ def run_margin_inference(data_examples, model, tokenizer, device, max_length,
     )
 
 
-def run_ensemble_inference(data_examples, model, tokenizer, device, max_length, **kwargs):
-    """Run inference with ensemble strategy"""
-    return run_inference(
-        data_examples, model, tokenizer, device, max_length,
-        strategy="ensemble",
-        **kwargs
-    )
-
-
 def run_logreg(
     data_examples, model, tokenizer, device, max_length,
     lr_coefs: np.ndarray,
@@ -543,10 +493,6 @@ results = run_inference(data_examples, model, tokenizer, device, max_length,
 # Use margin-based strategy
 results = run_inference(data_examples, model, tokenizer, device, max_length, 
                        strategy="margin", m1=0.5, m2=0.2, m3=0.05)
-
-# Use ensemble strategy
-results = run_inference(data_examples, model, tokenizer, device, max_length, 
-                       strategy="ensemble")
 
 # Use logistic regression strategy
 results = run_inference(data_examples, model, tokenizer, device, max_length, 

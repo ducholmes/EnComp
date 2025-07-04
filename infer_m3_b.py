@@ -144,58 +144,6 @@ class LossAwareStrategy(BaseInferenceStrategy):
         return predictions
 
 
-class MultiScaleStrategy(BaseInferenceStrategy):
-    """Strategy using multiple threshold scales and voting"""
-    
-    def __init__(self, scales: List[float] = None, voting_threshold: float = 0.6):
-        super().__init__()
-        self.scales = scales or [0.5, 0.7, 0.85, 0.95]  # Multiple percentile thresholds
-        self.voting_threshold = voting_threshold
-    
-    def predict_critical_sentences(
-        self, 
-        deltas: Dict[int, float], 
-        min_positive_delta: float = 0.0,
-        context_info: Optional[Dict] = None,
-        **kwargs
-    ) -> List[str]:
-        if not deltas:
-            return []
-        
-        n_sentences = len(deltas)
-        predictions = ["no"] * n_sentences
-        stats = self.get_delta_statistics(deltas)
-        
-        positive_deltas = [d for d in deltas.values() if d > min_positive_delta]
-        if not positive_deltas:
-            return predictions
-        
-        # Multi-scale voting
-        votes = defaultdict(float)
-        
-        for scale in self.scales:
-            threshold = np.percentile(positive_deltas, scale * 100)
-            threshold = max(threshold, min_positive_delta)
-            
-            # Weight votes by scale (higher percentiles get more weight)
-            weight = scale
-            
-            for i, delta in deltas.items():
-                if delta >= threshold:
-                    votes[i] += weight
-        
-        # Normalize votes
-        max_possible_votes = sum(self.scales)
-        normalized_votes = {i: vote/max_possible_votes for i, vote in votes.items()}
-        
-        # Apply voting threshold
-        for i, vote_ratio in normalized_votes.items():
-            if vote_ratio >= self.voting_threshold:
-                predictions[i] = "yes"
-        
-        return predictions
-
-
 class DynamicThresholdStrategy(BaseInferenceStrategy):
     """Strategy with dynamic threshold based on example characteristics"""
     
@@ -315,9 +263,6 @@ class HierarchicalStrategy(BaseInferenceStrategy):
         return predictions
 
 
-
-
-
 def run_enhanced_inference(
     data_examples: List[Dict[str, Any]],
     model: nn.Module,
@@ -335,7 +280,6 @@ def run_enhanced_inference(
     # Initialize strategy
     strategy_map = {
         "loss_aware": LossAwareStrategy,
-        "multi_scale": MultiScaleStrategy, 
         "dynamic": DynamicThresholdStrategy,
         "hierarchical": HierarchicalStrategy,
     }
