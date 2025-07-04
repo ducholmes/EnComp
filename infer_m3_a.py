@@ -119,6 +119,55 @@ class AdaptiveThresholdStrategy(InferenceStrategy):
         return predictions
 
 
+class NormAbsAdaptiveThreshStrategy(InferenceStrategy):
+    """Adaptive threshold using delta normalized by abs(p0)"""
+
+    def __init__(self, min_delta_threshold: float = 0.0, use_gap_detection: bool = True, epsilon: float = 1e-6):
+        self.min_delta_threshold = min_delta_threshold
+        self.use_gap_detection = use_gap_detection
+        self.epsilon = epsilon
+
+    def predict_critical_sentences(
+        self,
+        deltas: Dict[int, float],
+        p0: float,
+        min_positive_delta: float = 0.0,
+        **kwargs
+    ) -> List[str]:
+        if not deltas:
+            return []
+
+        n_sentences = len(deltas)
+        norm_deltas = {i: delta / (abs(p0) + self.epsilon) for i, delta in deltas.items()}
+        norm_delta_values = list(norm_deltas.values())
+        predictions = ["no"] * n_sentences
+
+        # Filter positive normalized deltas
+        positive_norm_deltas = [d for d in norm_delta_values if d > min_positive_delta]
+        if not positive_norm_deltas:
+            return predictions
+
+        # Adaptive threshold using gap detection
+        if self.use_gap_detection and len(positive_norm_deltas) > 1:
+            sorted_deltas = sorted(positive_norm_deltas, reverse=True)
+            gaps = [sorted_deltas[i] - sorted_deltas[i+1] for i in range(len(sorted_deltas)-1)]
+            if gaps:
+                max_gap_idx = np.argmax(gaps)
+                adaptive_threshold = sorted_deltas[max_gap_idx + 1]
+                threshold = max(adaptive_threshold, self.min_delta_threshold, min_positive_delta)
+            else:
+                threshold = max(self.min_delta_threshold, min_positive_delta)
+        else:
+            threshold = max(self.min_delta_threshold, min_positive_delta)
+
+        # Apply threshold
+        for i, norm_delta in norm_deltas.items():
+            if norm_delta >= threshold and norm_delta > min_positive_delta:
+                predictions[i] = "yes"
+
+        return predictions
+
+
 class MarginBasedStrategy(InferenceStrategy):
     """Strategy based on learned margins from loss function"""
     
@@ -228,10 +277,15 @@ class DocFirstInferenceStrategy(InferenceStrategy):
             return ["no"] * n
 
         # --- Stage 2: Per-sentence classification --------------------------- #
-        # Proceed if either condition was met.
-        return self.base_strategy.predict_critical_sentences(
-            deltas, min_positive_delta=min_positive_delta, **kwargs
-        )
+        # Call base_strategy with or without p0 depending on its type
+        if isinstance(self.base_strategy, NormAbsAdaptiveThreshStrategy):
+            return self.base_strategy.predict_critical_sentences(
+                deltas, p0, min_positive_delta=min_positive_delta, **kwargs
+            )
+        else:
+            return self.base_strategy.predict_critical_sentences(
+                deltas, min_positive_delta=min_positive_delta, **kwargs
+            )
 
 
 def run_inference(

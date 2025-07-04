@@ -25,7 +25,8 @@ from infer_m3_b import (
 from infer_m3_a import (
     AdaptiveThresholdStrategy,
     MarginBasedStrategy,
-    InferenceStrategy
+    InferenceStrategy,
+    NormAbsAdaptiveThreshStrategy,
 )
 from tqdm import tqdm
 from model3 import TextProbNet
@@ -46,6 +47,8 @@ def get_strategy_instance(strategy_name: str, strategy_specific_kwargs: Optional
         return AdaptiveThresholdStrategy(**strategy_specific_kwargs)
     elif strategy_name == "margin":
         return MarginBasedStrategy(**strategy_specific_kwargs)
+    elif strategy_name == "norm_adaptive":
+        return NormAbsAdaptiveThreshStrategy(**strategy_specific_kwargs)
     
     else:
         raise ValueError(f"Unknown strategy: {strategy_name}")
@@ -145,7 +148,8 @@ def calculate_deltas_for_data(
                  results_with_deltas.append({
                     "original_data": data_example,
                     "deltas": {},
-                    "n_sentences": 0
+                    "n_sentences": 0,
+                    "p0": -float('inf')
                 })
             continue
 
@@ -179,7 +183,8 @@ def calculate_deltas_for_data(
                 results_with_deltas.append({
                     "original_data": data_example,
                     "deltas": {k: -float('inf') for k in range(n_sents)},
-                    "n_sentences": n_sents
+                    "n_sentences": n_sents,
+                    "p0": -float('inf')
                 })
             continue
 
@@ -193,6 +198,7 @@ def calculate_deltas_for_data(
             sentences_data = data_example.get("sentences", [])
             n_sentences = len(sentences_data)
             deltas = {}
+            p0_score = -float('inf')
 
             if n_sentences > 0:
                 s0 = output_scores.get((item_idx_in_batch, 0))
@@ -201,6 +207,7 @@ def calculate_deltas_for_data(
                     for sent_idx in range(n_sentences):
                         deltas[sent_idx] = -float('inf') 
                 else:
+                    p0_score = s0
                     for sent_idx in range(n_sentences):
                         s_i_plus_1 = output_scores.get((item_idx_in_batch, sent_idx + 1))
                         if s_i_plus_1 is None:
@@ -212,7 +219,8 @@ def calculate_deltas_for_data(
             results_with_deltas.append({
                 "original_data": data_example,
                 "deltas": deltas,
-                "n_sentences": n_sentences
+                "n_sentences": n_sentences,
+                "p0": p0_score
             })
             
     return results_with_deltas
@@ -238,7 +246,7 @@ def evaluate_model_strategy_search(
         # From infer_m3_b.py
         "dynamic", "hierarchical",
         # From infer_m3_a.py  
-        "adaptive", "margin",
+        "adaptive", "margin", "norm_adaptive",
     ]
     
     # Generate min_delta values to test
@@ -286,6 +294,7 @@ def evaluate_model_strategy_search(
                 original_example = example_with_deltas["original_data"]
                 deltas = example_with_deltas["deltas"]
                 n_sentences = example_with_deltas["n_sentences"]
+                p0 = example_with_deltas.get("p0", -float('inf')) # Get p0 score
 
                 if not deltas and n_sentences > 0:
                      predicted_labels_list = ["no"] * n_sentences
@@ -306,18 +315,28 @@ def evaluate_model_strategy_search(
                     # Call predict_critical_sentences with appropriate parameters
                     if hasattr(inference_strategy, 'predict_critical_sentences'):
                         try:
+                            if strategy_name == "norm_adaptive":
+                                predicted_labels_list = inference_strategy.predict_critical_sentences(
+                                    deltas=deltas,
+                                    p0=p0,
+                                    min_positive_delta=min_delta
+                                )
                             # Try with context_info first (for infer_m3_b strategies)
-                            predicted_labels_list = inference_strategy.predict_critical_sentences(
-                                deltas=deltas, 
-                                min_positive_delta=min_delta,
-                                context_info=context_info
-                            )
-                        except TypeError:
-                            # Fallback for infer_m3_a strategies that don't accept context_info
-                            predicted_labels_list = inference_strategy.predict_critical_sentences(
-                                deltas=deltas, 
-                                min_positive_delta=min_delta
-                            )
+                            elif strategy_name in ["dynamic", "hierarchical"]:
+                                predicted_labels_list = inference_strategy.predict_critical_sentences(
+                                    deltas=deltas, 
+                                    min_positive_delta=min_delta,
+                                    context_info=context_info
+                                )
+                            else:
+                                # Fallback for other infer_m3_a strategies that don't accept context_info
+                                predicted_labels_list = inference_strategy.predict_critical_sentences(
+                                    deltas=deltas, 
+                                    min_positive_delta=min_delta
+                                )
+                        except TypeError as e:
+                            print(f"Warning: TypeError calling predict_critical_sentences for {strategy_name}. {e}")
+                            predicted_labels_list = ["no"] * n_sentences
                     else:
                         predicted_labels_list = ["no"] * n_sentences
                     
@@ -410,9 +429,9 @@ def main():
     parser.add_argument("--save_pickle", type=str, help="Path to save computed deltas as pickle file")
     
     # Search parameters
-    parser.add_argument("--min_delta_min", type=float, default=0.001, help="Minimum value for min_delta search range")
+    parser.add_argument("--min_delta_min", type=float, default=0.000, help="Minimum value for min_delta search range")
     parser.add_argument("--min_delta_max", type=float, default=0.030, help="Maximum value for min_delta search range")
-    parser.add_argument("--min_delta_steps", type=int, default=30, help="Number of min_delta values to test")
+    parser.add_argument("--min_delta_steps", type=int, default=31, help="Number of min_delta values to test")
     
     # Model parameters
     parser.add_argument("--max_length", type=int, default=1930, help="Maximum sequence length for tokenization")
@@ -539,7 +558,7 @@ def main():
 
     # Strategy evaluation phase (common for both paths)
     print(f"\nStarting strategy and min_delta search...")
-    print(f"Available strategies: dynamic, hierarchical, adaptive, margin")
+    print(f"Available strategies: dynamic, hierarchical, adaptive, margin, norm_adaptive")
     print(f"Min delta range: {args.min_delta_min} to {args.min_delta_max} ({args.min_delta_steps} steps)")
     
     evaluation_results = evaluate_model_strategy_search(
