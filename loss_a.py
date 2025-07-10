@@ -4,40 +4,16 @@ import torch.nn.functional as F
 from typing import Dict
 
 
-class FocalBCELoss(nn.Module):
-    def __init__(self, gamma=2.0, alpha=0.25, reduction='mean'):
-        super(FocalBCELoss, self).__init__()
-        self.gamma = gamma
-        self.alpha = alpha
-        self.reduction = reduction
-
-    def forward(self, inputs, targets):
-        """
-        inputs: raw logits from your model (before sigmoid)
-        targets: binary labels (0 or 1)
-        """
-        BCE_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction='none')
-        pt = torch.exp(-BCE_loss) # Prevents nans
-        F_loss = self.alpha * (1-pt)**self.gamma * BCE_loss
-
-        if self.reduction == 'mean':
-            return F_loss.mean()
-        elif self.reduction == 'sum':
-            return F_loss.sum()
-        else:
-            return F_loss
-
-
 class SentenceImportanceLoss(nn.Module):
     def __init__(
         self,
-        m1: float = 0.5,
-        m2: float = 0.2,
+        m1: float = 0.4,
+        m2: float = 0.4,
         m3: float = 0.02,
         alpha: float = 1.0,
-        beta: float = 0.0,
+        beta: float = 1.0,
         gamma: float = 1.0,
-        bce_weight: float = 1.0,
+        bce_weight: float = 0.75,
         reduction: str = "mean",
     ):
         super().__init__()
@@ -51,8 +27,8 @@ class SentenceImportanceLoss(nn.Module):
         self.gamma = gamma
         self.bce_weight = bce_weight
         self.reduction = reduction
-        pos_weight = torch.tensor([5.0], device="cuda")
-        self.bce_loss = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+        pos_weight = torch.tensor([6.0], device="cuda")
+        self.bce_loss = nn.BCEWithLogitsLoss(pos_weight=pos_weight, reduction='mean')
 
     def forward(
         self,
@@ -181,7 +157,7 @@ class SentenceImportanceLoss(nn.Module):
                     bce_loss_variants = self.bce_loss(
                         scores_for_removed_sents, 
                         torch.zeros_like(scores_for_removed_sents)
-                    ).mean()
+                    )
                     
                     # For "no" docs, we want all p_k to be similar to p0, so delta ≈ 0
                     deltas_no_doc = p0_tensor - scores_for_removed_sents
