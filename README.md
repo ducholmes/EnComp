@@ -67,5 +67,6 @@ TODO:
 - [x] Revise the eval script to saved down the model output (p scores) to file (either run directly or load p score from file)
 - [x] Also in the same eval script, at the same time for another report, find the special best which having best avg(F1, Recall).
 - [x] Tune the `T_rescue_delta` which is from the new DocFirstInferenceStrategy with given p score list from saved pickle files
-- [ ] Review the AdaptiveThresholdStrategy by the discussion of: "is clever, but finding the "largest gap" can be sensitive to outliers." Let see exactly what AdaptiveThresholdStrategy do, sort the delta and find the gap or what.
-- [ ] Fix the group data script to avoid too long context (over 18 sentences) in the case of grouping small (<=3 sentences). Note, natural long context is infact, no touch.
+- [x] Review the AdaptiveThresholdStrategy by the discussion of: "is clever, but finding the "largest gap" can be sensitive to outliers." Let see exactly what AdaptiveThresholdStrategy do, sort the delta and find the gap or what.
+- [x] Fix the group data script to avoid too long context (over 18 sentences) in the case of grouping small (<=3 sentences). Note, natural long context is infact, no touch.
+- [ ] Trying to assign higher weights to longer contexts in the loss function during training. This penalizes errors on long contexts more heavily, encouraging the model to prioritize them. (Similarly for too short context)
