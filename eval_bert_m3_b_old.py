@@ -424,7 +424,7 @@ def main():
 
     # --- Search and Execution Arguments ---
     parser.add_argument("--output_dir", type=str, default="./results_search", help="Directory to save results")
-    parser.add_argument("--t_doc_min", type=float, default=0.01, help="Minimum value for T_doc search range")
+    parser.add_argument("--t_doc_min", type=float, default=-0.1, help="Minimum value for T_doc search range")
     parser.add_argument("--t_doc_max", type=float, default=0.6, help="Maximum value for T_doc search range")
     parser.add_argument("--t_doc_step", type=float, default=0.01, help="Step size for T_doc search")
     parser.add_argument("--min_delta_min", type=float, default=0.01, help="Minimum value for min_delta search range")
