@@ -22,18 +22,54 @@ def merge_short_samples(samples):
         # Keep all long samples as-is
         first_pass_samples.extend(long_samples)
 
-        # Merge all short samples into one, if any exist
+        # Handle short samples
         if short_samples:
-            merged_context = '\n'.join(s['full_context'] for s in short_samples)
-            merged_sentences = []
-            for s in short_samples:
-                merged_sentences.extend(s['sentences'])
-            merged_sample = {
-                'question': question,
-                'full_context': merged_context,
-                'sentences': merged_sentences
-            }
-            first_pass_samples.append(merged_sample)
+            # Calculate total sentences in short samples
+            total_sentences = sum(len(s['sentences']) for s in short_samples)
+            
+            if total_sentences <= 19:
+                # Merge all short samples into one
+                merged_context = '\n'.join(s['full_context'] for s in short_samples)
+                merged_sentences = []
+                for s in short_samples:
+                    merged_sentences.extend(s['sentences'])
+                merged_sample = {
+                    'question': question,
+                    'full_context': merged_context,
+                    'sentences': merged_sentences
+                }
+                first_pass_samples.append(merged_sample)
+            else:
+                # Split into 2 groups with equal number of short samples
+                mid_point = len(short_samples) // 2
+                group1 = short_samples[:mid_point]
+                group2 = short_samples[mid_point:]
+                
+                # Create merged sample for group1
+                if group1:
+                    merged_context1 = '\n'.join(s['full_context'] for s in group1)
+                    merged_sentences1 = []
+                    for s in group1:
+                        merged_sentences1.extend(s['sentences'])
+                    merged_sample1 = {
+                        'question': question,
+                        'full_context': merged_context1,
+                        'sentences': merged_sentences1
+                    }
+                    first_pass_samples.append(merged_sample1)
+                
+                # Create merged sample for group2
+                if group2:
+                    merged_context2 = '\n'.join(s['full_context'] for s in group2)
+                    merged_sentences2 = []
+                    for s in group2:
+                        merged_sentences2.extend(s['sentences'])
+                    merged_sample2 = {
+                        'question': question,
+                        'full_context': merged_context2,
+                        'sentences': merged_sentences2
+                    }
+                    first_pass_samples.append(merged_sample2)
     
     # Second pass: Handle remaining short samples
     final_samples = []
