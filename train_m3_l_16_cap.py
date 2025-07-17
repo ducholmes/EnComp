@@ -27,7 +27,7 @@ from data_load_a import (
     SentImpSet,
     collate_fn_sent_imp,
 )
-from loss_a import SentenceImportanceLoss
+from loss_c import SentenceImportanceLoss
 from model3 import TextProbNet
 
 def validate_model(model, val_dataloader, loss_criterion, device):
@@ -386,10 +386,10 @@ if __name__ == "__main__":
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
     parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
     parser.add_argument("--margin_m1", type=float, default=0.35)
-    parser.add_argument("--margin_m2", type=float, default=0.3)
-    parser.add_argument("--margin_m3", type=float, default=0.02)
+    parser.add_argument("--margin_m2", type=float, default=0.35)
+    parser.add_argument("--margin_m3", type=float, default=0.035)
     parser.add_argument("--alpha", type=float, default=1.5)
-    parser.add_argument("--beta", type=float, default=1.0)
+    parser.add_argument("--beta", type=float, default=1.5)
     parser.add_argument("--gamma", type=float, default=1.0)
     parser.add_argument("--labelf", action="store_true")
 

@@ -1,8 +1,7 @@
-# train.py for model 3 - Revised for LoRA Fine-tuning with FP16
-
 import torch
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
+from torch.amp import GradScaler, autocast
 
 from transformers import (
     AutoTokenizer,
@@ -16,10 +15,6 @@ from peft import (
 )
 # --- End PEFT Imports ---
 
-# --- Mixed Precision Training Imports ---
-from torch.amp import autocast, GradScaler  # Using torch.amp instead of torch.cuda.amp
-# --- End Mixed Precision Training Imports ---
-
 import json
 import functools
 import argparse
@@ -28,8 +23,6 @@ import os
 import gc
 
 # Set environment variables
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
-# Keep this VRAM config, it's generally useful
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 # --- Import custom modules ---
@@ -41,6 +34,45 @@ from loss import SentenceImportanceLoss
 # --- Use original model definition which contains the transformer ---
 from model3 import TextProbNet # Using the version with AttentionPooling head
 
+def validate_model(model, val_dataloader, loss_criterion, device):
+    """Function to validate the model."""
+    model.eval()  # Set model to evaluation mode
+    total_val_loss = 0.0
+    val_progress_bar = tqdm(val_dataloader, desc="Validation", leave=True)
+
+    with torch.no_grad():
+        for batch in val_progress_bar:
+            try:
+                input_ids = batch["input_ids"].to(device, non_blocking=True)
+                attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+                origin_ids = batch["origin_ids"]
+                context_indices = batch["context_indices"]
+                labels_map = batch["labels_map"]
+
+                with autocast(device_type='cuda'):
+                    probabilities, _ = model(input_ids=input_ids, attention_mask=attention_mask)
+                    loss = loss_criterion(
+                        model_outputs=probabilities,
+                        origin_ids=origin_ids,
+                        context_indices=context_indices,
+                        labels_map=labels_map,
+                    )
+
+                if isinstance(loss, torch.Tensor):
+                    total_val_loss += loss.item()
+                    val_progress_bar.set_postfix({"val_loss": f"{loss.item():.4f}"})
+                else:
+                    val_progress_bar.set_postfix({"val_loss": "N/A"})
+
+            except Exception as e:
+                print(f"\nError during validation forward/loss pass: {e}")
+                val_progress_bar.set_postfix({"val_loss": "Error"})
+            finally:
+                del input_ids, attention_mask, probabilities, loss, batch  # Cleanup batch tensors
+
+    avg_val_loss = total_val_loss / len(val_dataloader) if len(val_dataloader) > 0 else 0.0
+    print(f"Average Validation Loss: {avg_val_loss:.4f}")
+    return avg_val_loss
 
 def train(args):
     """Main training function"""
@@ -54,13 +86,8 @@ def train(args):
         print("Using CPU")
 
     # --- Set PyTorch dtype for FP16 ---
-    pt_dtype = torch.float16 if args.fp16 else torch.float32
-    print(f"Using precision: {'fp16' if args.fp16 else 'fp32'} (PyTorch dtype: {pt_dtype})")
-
-    # --- Initialize gradient scaler for FP16 ---
-    scaler = GradScaler() if args.fp16 else None
-    if args.fp16:
-        print("Gradient scaler initialized for mixed precision training")
+    pt_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    print(f"Using precision: {pt_dtype}")
 
     # --- Tokenizer ---
     print(f"Loading tokenizer: {args.model_name}")
@@ -161,7 +188,6 @@ def train(args):
         print("PEFT LoRA wrapper applied.")
         model.bert.print_trainable_parameters() # Show what's trainable (should be LoRA + maybe head)
 
-
         # --- Optional: Freeze base model parameters (already mostly done by get_peft_model) ---
         # Ensure only LoRA and potentially the custom head are trainable
         # PEFT's get_peft_model usually handles freezing the base model correctly.
@@ -192,19 +218,12 @@ def train(args):
         print(f"Total params: {total_params}")
         print(f"Trainable params: {trainable_params} ({100 * trainable_params / total_params:.2f}%)")
 
-
     except Exception as e:
         print(f"Error loading model or applying PEFT: {e}")
         import traceback
         traceback.print_exc()
         return
 
-    # --- Convert model to FP16 if needed ---
-    if args.fp16:
-        # Note: We don't convert the entire model to half, as that would affect stored parameters
-        # Instead, we'll use autocast context during forward/backward passes
-        print("Using FP16 for forward/backward passes via autocast")
-    
     model.to(device)
     print(f"Model (with LoRA) loaded to {device}.")
 
@@ -228,7 +247,6 @@ def train(args):
     optimizer = AdamW(optimizer_grouped_parameters, lr=args.lr, eps=args.adam_epsilon)
     print("Optimizer created for trainable parameters (LoRA + Head).")
 
-
     num_update_steps_per_epoch = max(1, len(train_dataloader) // args.gradient_accumulation_steps)
     total_steps = num_update_steps_per_epoch * args.num_epochs
 
@@ -237,6 +255,9 @@ def train(args):
     )
     print("Scheduler created.")
 
+    # --- Mixed Precision Training Setup ---
+    scaler = GradScaler()
+
     # --- Training Loop ---
     print("\n--- Starting LoRA Training ---")
     print(f"  Num Epochs = {args.num_epochs}")
@@ -244,7 +265,7 @@ def train(args):
     print(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
     print(f"  Effective Batch Size = {args.per_device_batch_size * args.gradient_accumulation_steps}")
     print(f"  Total Optimization Steps = {total_steps}")
-    print(f"  Precision = {'fp16' if args.fp16 else 'fp32'}")
+    print(f"  Precision = {pt_dtype}")
     print(f"  Gradient Checkpointing = {args.gradient_checkpointing}") # GC is applied to base model before PEFT
     print(f"  Attention Implementation = {args.attn_implementation}")
     print("-" * 30)
@@ -271,60 +292,42 @@ def train(args):
                 print(f"\nError moving batch {step} data to device: {e}")
                 continue
 
-            # Model forward pass with autocast for FP16
+            # Model forward pass with autocast
             try:
-                # Use autocast context manager for mixed precision with updated syntax
-                with autocast(device_type='cuda' if device.type == 'cuda' else 'cpu', enabled=args.fp16):
+                with autocast(device_type='cuda'):
                     # Model forward now uses the PEFT-wrapped base model implicitly
                     probabilities, _ = model(
                         input_ids=input_ids, attention_mask=attention_mask
                     )
-                    
-                    # Loss calculation (still inside autocast)
                     loss = loss_criterion(
                         model_outputs=probabilities,
                         origin_ids=origin_ids,
                         context_indices=context_indices,
                         labels_map=labels_map,
                     )
-                    
-                    # Normalize loss for gradient accumulation
-                    if isinstance(loss, torch.Tensor):
-                        loss = loss / args.gradient_accumulation_steps
-                    else:
-                        print(f"\nWarning: Loss is not a tensor at step {step}. Type: {type(loss)}. Skipping.")
-                        continue
             except Exception as e:
                 print(f"\nError during model forward pass (step {step}): {e}")
                 continue
 
-            # Backpropagation with scaler for FP16
-            if args.fp16:
-                scaler.scale(loss).backward()
+            # Normalize loss for gradient accumulation
+            if isinstance(loss, torch.Tensor):
+                loss = loss / args.gradient_accumulation_steps
             else:
-                loss.backward()
+                print(f"\nWarning: Loss is not a tensor at step {step}. Type: {type(loss)}. Skipping.")
+                continue
+
+            # Backpropagation (only computes gradients for requires_grad=True params)
+            scaler.scale(loss).backward()
 
             # --- Optimizer Step ---
             if (step + 1) % args.gradient_accumulation_steps == 0 or (step + 1) == len(train_dataloader):
-                if args.fp16:
-                    # For FP16, use gradient scaler
-                    scaler.unscale_(optimizer)  # Unscale gradients for clipping
-                    torch.nn.utils.clip_grad_norm_(
-                        [p for p in model.parameters() if p.requires_grad], # Clip only trainable grads
-                        args.max_grad_norm
-                    )
-                    # Update weights with scaled gradients
-                    scaler.step(optimizer)
-                    # Update scaler for next iteration
-                    scaler.update()
-                else:
-                    # For FP32, use standard optimizer step
-                    torch.nn.utils.clip_grad_norm_(
-                        [p for p in model.parameters() if p.requires_grad], # Clip only trainable grads
-                        args.max_grad_norm
-                    )
-                    optimizer.step()
-                
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(
+                    [p for p in model.parameters() if p.requires_grad], # Clip only trainable grads
+                    args.max_grad_norm
+                 )
+                scaler.step(optimizer)
+                scaler.update()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
@@ -356,42 +359,7 @@ def train(args):
 
         # --- Validation Loop ---
         if val_dataloader:
-            model.eval() # Set model to evaluation mode
-            total_val_loss = 0.0
-            val_progress_bar = tqdm(val_dataloader, desc=f"Epoch {epoch+1} Validation", leave=True)
-            with torch.no_grad():
-                for batch in val_progress_bar:
-                    try:
-                        input_ids = batch["input_ids"].to(device, non_blocking=True)
-                        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
-                        origin_ids = batch["origin_ids"]
-                        context_indices = batch["context_indices"]
-                        labels_map = batch["labels_map"]
-
-                        # Use autocast for validation too with updated syntax
-                        with autocast(device_type='cuda' if device.type == 'cuda' else 'cpu', enabled=args.fp16):
-                            probabilities, _ = model(input_ids=input_ids, attention_mask=attention_mask)
-                            loss = loss_criterion(
-                                model_outputs=probabilities,
-                                origin_ids=origin_ids,
-                                context_indices=context_indices,
-                                labels_map=labels_map,
-                            )
-
-                        if isinstance(loss, torch.Tensor):
-                            total_val_loss += loss.item()
-                            val_progress_bar.set_postfix({"val_loss": f"{loss.item():.4f}"})
-                        else:
-                             val_progress_bar.set_postfix({"val_loss": "N/A"})
-
-                    except Exception as e:
-                        print(f"\nError during validation forward/loss pass: {e}")
-                        val_progress_bar.set_postfix({"val_loss": "Error"})
-                    finally:
-                        del input_ids, attention_mask, probabilities, loss, batch # Cleanup batch tensors
-
-            avg_val_loss = total_val_loss / len(val_dataloader) if len(val_dataloader) > 0 else 0.0
-            print(f"Epoch {epoch+1} Average Validation Loss: {avg_val_loss:.4f}")
+            avg_val_loss = validate_model(model, val_dataloader, loss_criterion, device)
 
         # --- Save Model Checkpoint (Adapter + Custom Head) ---
         if args.saved_models:
@@ -427,7 +395,6 @@ def train(args):
                 import traceback
                 traceback.print_exc()
 
-
         # --- End of Epoch Cleanup ---
         gc.collect()
         if torch.cuda.is_available():
@@ -435,13 +402,12 @@ def train(args):
 
     print("\n--- LoRA Training finished. ---")
 
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train Sentence Importance Model with LoRA")
 
     # --- Data Args ---
     parser.add_argument("data_path", type=str, help="Path to the JSON data file.")
-    parser.add_argument("--saved_models", type=str, default="./saved", help="Directory to save model checkpoints.")
+    parser.add_argument("--saved_models", type=str, default="saved", help="Directory to save model checkpoints.")
     parser.add_argument("--max_seq_length", type=int, default=1930, help="Maximum sequence length.")
 
     # --- Model Args ---
@@ -453,22 +419,19 @@ if __name__ == "__main__":
     parser.add_argument("--lora_alpha", type=int, default=16, help="LoRA alpha scaling parameter.")
     parser.add_argument("--lora_dropout", type=float, default=0.1, help="LoRA dropout probability.")
 
-    # --- Mixed Precision Args ---
-    parser.add_argument("--fp16", action="store_true", help="Use FP16/mixed precision training.")
-
     # --- VRAM/Speed Optimization Args ---
-    parser.add_argument("--gradient_checkpointing", action="store_true", help="Enable gradient checkpointing in base model (apply BEFORE LoRA).")
-    parser.add_argument("--attn_implementation", type=str, default="sdpa", choices=["none", "sdpa", "flash_attention_2"], help="Attention implementation for base model.")
-    parser.add_argument("--gradient_accumulation_steps", type=int, default=6, help="Gradient accumulation steps.")
+    parser.add_argument("--gradient_checkpointing", default=True, help="Enable gradient checkpointing in base model (apply BEFORE LoRA).")
+    parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["none", "sdpa", "flash_attention_2"])
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=6)
 
     # --- Standard Training Args ---
     parser.add_argument("--num_epochs", type=int, default=3, help="Number of training epochs.")
     parser.add_argument("--per_device_batch_size", type=int, default=1, help="Batch size per GPU (micro-batch).")
-    parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate (LoRA often uses higher LR than full fine-tuning).") # Adjusted default LR for LoRA
+    parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate (LoRA often uses higher LR than ft).")
     parser.add_argument("--adam_epsilon", type=float, default=1e-8, help="AdamW epsilon.")
     parser.add_argument("--warmup_steps", type=int, default=100, help="Linear warmup steps.")
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
-    parser.add_argument("--num_workers", type=int, default=6, help="DataLoader workers.")
+    parser.add_argument("--num_workers", type=int, default=12, help="DataLoader workers.")
 
     # --- Loss Args ---
     parser.add_argument("--margin_m1", type=float, default=0.5)
@@ -479,14 +442,6 @@ if __name__ == "__main__":
     parser.add_argument("--gamma", type=float, default=1.0)
 
     args = parser.parse_args()
-
-    # --- Use Provided LoRA Config ---
-    args.lora_r = 8
-    args.lora_alpha = 16
-    args.lora_dropout = 0.1
-
-    # --- Enable FP16 by default ---
-    args.fp16 = True  # Set FP16 to true by default for VRAM savings
 
     # --- Run Training ---
     try:
