@@ -1,5 +1,6 @@
 import json
 import argparse
+import time
 import spacy
 from typing import List, Dict, Any, Tuple
 from collections import defaultdict
@@ -247,6 +248,7 @@ def compress_contexts_batch(questions_data: List[Dict], k: int, batch_size: int)
         preprocessed_data.append((question_data['question'], processed_segments, question_data))
     
     # Process in batches for compression
+    compression_start = time.time()
     for i in range(0, len(preprocessed_data), batch_size):
         batch = preprocessed_data[i:i + batch_size]
         
@@ -272,7 +274,8 @@ def compress_contexts_batch(questions_data: List[Dict], k: int, batch_size: int)
                 'compressed_document': final_document
             }
             all_results.append(result)
-    
+    avg_compress_time = (time.time() - compression_start) / len(questions_data)
+    print(f"Avg compression time per question: {avg_compress_time*1000:.4f} ms")
     return all_results
 
 def main():
