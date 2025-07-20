@@ -270,9 +270,14 @@ def compress_contexts_batch(questions_data: List[Dict], k: int, batch_size: int)
             # Return result with answer preserved
             result = {
                 'question': original_data['question'],
-                'answer': original_data.get('answer', original_data.get('answers')),
                 'compressed_document': final_document
             }
+            # Add either 'answer' or 'answers' field based on which exists
+            if 'answer' in original_data:
+                result['answer'] = original_data.get('answer')
+            elif 'answers' in original_data:
+                result['answers'] = original_data.get('answers')
+
             all_results.append(result)
     avg_compress_time = (time.time() - compression_start) / len(questions_data)
     print(f"Avg compression time per question: {avg_compress_time*1000:.4f} ms")
