@@ -1,13 +1,14 @@
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
 import time
-from typing import List, Optional
+from typing import List
 import warnings
 import json
 import argparse
 from collections import Counter
-import re
+import regex
 import string
+import unicodedata
 
 warnings.filterwarnings("ignore")
 
@@ -68,7 +69,7 @@ class LlamaBatchProcessor:
             Formatted prompt string.
         """
         messages = [
-            {"role": "system", "content": "You are a helpful assistant that answers questions using the provided context. If the context is insufficient, supplement with your knowledge to find answer. Answer concisely."},
+            {"role": "system", "content": "You are a helpful assistant that answers questions with the provided context (maybe insufficient). Answer concisely."},
             {"role": "user", "content": f"Context: ```{context}```\nQuestion: {question}\nAnswer:"}
         ]
         
@@ -166,9 +167,9 @@ class LlamaBatchProcessor:
             print("GPU cache cleared")
 
 def normalize_answer(s):
-    """Lower text and remove punctuation, articles and extra whitespace."""
+    """Normalize answer using DPR-style normalization (improved from SQuAD)."""
     def remove_articles(text):
-        return re.sub(r'\b(a|an|the)\b', ' ', text)
+        return regex.sub(r'\b(a|an|the)\b', ' ', text)
 
     def white_space_fix(text):
         return ' '.join(text.split())
@@ -180,41 +181,99 @@ def normalize_answer(s):
     def lower(text):
         return text.lower()
 
-    return white_space_fix(remove_articles(remove_punc(lower(s))))
+    def normalize_unicode(text):
+        return unicodedata.normalize('NFD', text)
+
+    return white_space_fix(remove_articles(remove_punc(lower(normalize_unicode(s)))))
 
 def f1_score(prediction, ground_truth):
+    """Calculate F1 score between prediction and a single ground truth."""
     prediction_tokens = normalize_answer(prediction).split()
     ground_truth_tokens = normalize_answer(ground_truth).split()
     common = Counter(prediction_tokens) & Counter(ground_truth_tokens)
     num_same = sum(common.values())
     if num_same == 0:
         return 0
-    precision = 1.0 * num_same / len(prediction_tokens)
-    recall = 1.0 * num_same / len(ground_truth_tokens)
+    precision = 1.0 * num_same / len(prediction_tokens) if len(prediction_tokens) > 0 else 0
+    recall = 1.0 * num_same / len(ground_truth_tokens) if len(ground_truth_tokens) > 0 else 0
+    if precision + recall == 0:
+        return 0
     f1 = (2 * precision * recall) / (precision + recall)
     return f1
 
 def exact_match_score(prediction, ground_truth):
+    """Calculate exact match score between prediction and a single ground truth."""
     return (normalize_answer(prediction) == normalize_answer(ground_truth))
 
-def evaluate(predictions, ground_truths):
-    f1 = exact_match = total = 0
-    for ground_truth, prediction in zip(ground_truths, predictions):
-        total += 1
-        exact_match += exact_match_score(prediction, ground_truth)
-        f1 += f1_score(prediction, ground_truth)
+def multi_answer_em(prediction, ground_truths):
+    """Calculate EM score for multiple ground truths - returns max EM."""
+    if isinstance(ground_truths, str):
+        ground_truths = [ground_truths]
+    return max([exact_match_score(prediction, gt) for gt in ground_truths])
+
+def multi_answer_f1(prediction, ground_truths):
+    """Calculate F1 score for multiple ground truths - returns max F1."""
+    if isinstance(ground_truths, str):
+        ground_truths = [ground_truths]
+    return max([f1_score(prediction, gt) for gt in ground_truths])
+
+def evaluate(predictions, ground_truths_list):
+    """
+    Evaluate predictions against ground truths (single or multiple answers per question).
     
-    exact_match = 100.0 * exact_match / total
-    f1 = 100.0 * f1 / total
+    Args:
+        predictions: List of predicted answers
+        ground_truths_list: List of ground truths (each can be string or list of strings)
+    
+    Returns:
+        Dictionary with exact_match and f1 scores
+    """
+    f1 = exact_match = total = 0
+    
+    for prediction, ground_truths in zip(predictions, ground_truths_list):
+        total += 1
+        exact_match += multi_answer_em(prediction, ground_truths)
+        f1 += multi_answer_f1(prediction, ground_truths)
+    
+    exact_match = 100.0 * exact_match / total if total > 0 else 0
+    f1 = 100.0 * f1 / total if total > 0 else 0
     
     return {'exact_match': exact_match, 'f1': f1}
 
+def extract_ground_truths(qa_data):
+    """
+    Extract ground truths from data, handling both 'answer' and 'answers' fields.
+    
+    Args:
+        qa_data: List of question-answer items
+        
+    Returns:
+        List of ground truths (each can be string or list of strings)
+    """
+    ground_truths = []
+    single_answer_count = 0
+    multi_answer_count = 0
+    
+    for item in qa_data:
+        if 'answer' in item:  # Single answer format
+            ground_truths.append(item['answer'])
+            single_answer_count += 1
+            continue
+        elif 'answers' in item and item['answers']:  # Multi-answer format
+            ground_truths.append(item['answers'])
+            multi_answer_count += 1
+        else:
+            raise ValueError(f"Item missing both 'answer' and 'answers' fields: {item}")
+    
+    print(f"Found {single_answer_count} single-answer questions and {multi_answer_count} multi-answer questions")
+    return ground_truths
+
 def main():
-    parser = argparse.ArgumentParser(description="Run Llama-3.1 for Q&A and evaluate.")
+    parser = argparse.ArgumentParser(description="Run Llama-3.1 for Q&A and evaluate with multi-answer support.")
     parser.add_argument("input_json", type=str, help="Path to the input JSON file.")
     parser.add_argument("--model_name", type=str, default="meta-llama/Meta-Llama-3.1-8B-Instruct", help="HuggingFace model identifier.")
     parser.add_argument("--device", type=str, default="cuda", help="Device to use ('auto', 'cuda', 'cpu').")
-    parser.add_argument("--batch_size", type=int, default=48, help="Batch size for processing prompts.")
+    parser.add_argument("--batch_size", "-b", type=int, default=48, help="Batch size for processing prompts.")
     parser.add_argument("--output_file", type=str, default=None, help="Path to save the results.")
     args = parser.parse_args()
 
@@ -223,9 +282,8 @@ def main():
     with open(args.input_json, 'r') as f:
         qa_data = json.load(f)
 
-    #TODO : undo the slicing for compressed_document in real running.
-    prompts = [processor.format_prompt(item['question'], item['compressed_document'][:400]) for item in qa_data]
-    ground_truths = [item['answer'] for item in qa_data]
+    prompts = [processor.format_prompt(item['question'], item['compressed_document']) for item in qa_data]
+    ground_truths = extract_ground_truths(qa_data)
 
     responses = processor.process_batch(prompts=prompts, batch_size=args.batch_size)
 
@@ -240,11 +298,19 @@ def main():
 
     output_data = []
     for i, item in enumerate(qa_data):
+        # Format ground truth for output (handle both single and multi-answer)
+        if isinstance(ground_truths[i], list):
+            gt_display = ground_truths[i]
+        else:
+            gt_display = [ground_truths[i]]
+            
         output_data.append({
             'question': item['question'],
             'context': item['compressed_document'],
-            'ground_truth': ground_truths[i],
-            'predicted_answer': responses[i]
+            'ground_truths': gt_display,
+            'predicted_answer': responses[i],
+            'exact_match': multi_answer_em(responses[i], ground_truths[i]),
+            'f1_score': multi_answer_f1(responses[i], ground_truths[i])
         })
 
     if args.output_file:

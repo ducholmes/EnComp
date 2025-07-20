@@ -69,4 +69,5 @@ TODO:
 - [x] Tune the `T_rescue_delta` which is from the new DocFirstInferenceStrategy with given p score list from saved pickle files
 - [x] Review the AdaptiveThresholdStrategy by the discussion of: "is clever, but finding the "largest gap" can be sensitive to outliers." Let see exactly what AdaptiveThresholdStrategy do, sort the delta and find the gap or what.
 - [x] Fix the group data script to avoid too long context (over 18 sentences) in the case of grouping small (<=3 sentences). Note, natural long context is infact, no touch.
-- [ ] Trying to assign higher weights to longer contexts in the loss function during training. This penalizes errors on long contexts more heavily, encouraging the model to prioritize them. (Similarly for too short context)
+- [x] Trying to assign higher weights to longer contexts in the loss function during training. This penalizes errors on long contexts more heavily, encouraging the model to prioritize them. (Similarly for too short context)
+- [x] Add negative from other question

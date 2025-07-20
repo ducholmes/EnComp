@@ -223,7 +223,7 @@ def mock_compression_function(batch_data: List[Tuple[str, List[Dict]]]) -> List[
         compressed_segments = []
         for segment in segments:
             compressed_segment = segment.copy()
-            compressed_segment['text'] = f"[COMPRESSED] {segment['text']}"
+            compressed_segment['text'] = f"{segment['text']}"
             compressed_segments.append(compressed_segment)
         batch_results.append(compressed_segments)
     
@@ -270,7 +270,7 @@ def compress_contexts_batch(questions_data: List[Dict], k: int, batch_size: int)
             # Return result with answer preserved
             result = {
                 'question': original_data['question'],
-                'answer': original_data['answer'],
+                'answer': original_data.get('answer', original_data.get('answers')),
                 'compressed_document': final_document
             }
             all_results.append(result)
