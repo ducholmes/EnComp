@@ -221,34 +221,40 @@ class MarginBasedStrategy(InferenceStrategy):
 ###############################################################################
 class DocFirstInferenceStrategy(InferenceStrategy):
     """
-    A hybrid two-stage strategy.
+    A hybrid two-stage strategy with "Logit Shortfall Compensation" soft-gating.
 
-    Stage 1: Checks if the document is likely answerable based on its overall score (p0).
-    Rescue Clause: If the document score is low, it checks for a "rescue signal" - 
-                   an exceptionally high delta that suggests a critical sentence exists anyway.
-    Stage 2: If either check passes, it delegates to a base strategy for sentence classification.
+    Stage 1: Checks if the document's score (p0) meets a probability threshold (T_doc).
+    Rescue Clause (Heuristic): If the score is low, it checks if the single best sentence's 
+                   delta is large enough to compensate for the document's logit shortfall.
+    Stage 2: If either check passes, it delegates to a base strategy.
     """
     def __init__(
         self,
         base_strategy: 'InferenceStrategy',
-        T_doc: float = 0.5,        # The primary sigmoid threshold for p0
-        T_rescue_delta: float = 0.25, # The delta value that triggers the rescue clause
-        hard_gate: bool = True,
+        T_doc: float = 0.5,
+        hard_gate: bool = False,
     ):
         """
         Args:
-            base_strategy: The sentence-level classification strategy (e.g., AdaptiveThresholdStrategy).
+            base_strategy: The sentence-level classification strategy.
             T_doc: The sigmoid probability threshold to consider a document answerable.
-            T_rescue_delta: If any single delta is above this value, we run Stage 2 even if p0 is low.
+            hard_gate: If True, disables the soft-gating rescue clause.
         """
         self.base_strategy = base_strategy
         self.T_doc = T_doc
-        self.T_rescue_delta = T_rescue_delta
         self.hard_gate = hard_gate
+        # Pre-calculate the logit threshold to avoid re-computing it every time
+        # Add a small epsilon to avoid log(0) if T_doc is 1.0
+        self.logit_T_doc = self._logit(self.T_doc)
 
     @staticmethod
     def _sigmoid(x: float) -> float:
         return 1 / (1 + np.exp(-x))
+        
+    @staticmethod
+    def _logit(p: float, epsilon: float = 1e-7) -> float:
+        p = np.clip(p, epsilon, 1 - epsilon)
+        return np.log(p / (1 - p))
 
     def predict_critical_sentences(
         self,
@@ -265,19 +271,23 @@ class DocFirstInferenceStrategy(InferenceStrategy):
         
         # Condition 1: Is the document score high enough?
         doc_score_is_high = self._sigmoid(p0) >= self.T_doc
-        if not doc_score_is_high and self.hard_gate:
-            return ["no"] * n
         
-        # Condition 2 (Rescue): Is there at least one very strong sentence signal?
-        max_delta = max(deltas.values())
-        has_strong_delta_signal = max_delta >= self.T_rescue_delta
+        # Condition 2 (Logit Shortfall Rescue): Does the best sentence compensate?
+        has_strong_delta_signal = False
+        if not self.hard_gate and not doc_score_is_high:
+            logit_shortfall = self.logit_T_doc - p0
+            # We only care about cases where we are below the threshold (positive shortfall)
+            if logit_shortfall > 0:
+                max_delta = max(deltas.values()) if deltas else 0
+                # Check if the best delta can make up for the shortfall
+                if max_delta >= logit_shortfall:
+                    has_strong_delta_signal = True
 
         # If the doc score is too low AND there's no strong delta to rescue it, exit.
         if not doc_score_is_high and not has_strong_delta_signal:
             return ["no"] * n
 
         # --- Stage 2: Per-sentence classification --------------------------- #
-        # Call base_strategy with or without p0 depending on its type
         if isinstance(self.base_strategy, NormAbsAdaptiveThreshStrategy):
             return self.base_strategy.predict_critical_sentences(
                 deltas, p0, min_positive_delta=min_positive_delta, **kwargs

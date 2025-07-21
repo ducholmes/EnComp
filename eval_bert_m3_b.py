@@ -169,11 +169,10 @@ def evaluate_docfirst_strategy_search(
     t_doc_step: float = 0.05,
     min_delta_range: Tuple[float, float] = (0.01, 0.4),
     min_delta_step: float = 0.01,
-    t_rescue_delta_range: Tuple[float, float] = (0.05, 0.35),
-    t_rescue_delta_step: float = 0.05,
+    args = None,
 ) -> Dict[str, Any]:
     """
-    Evaluate the model using doc-first strategy with hyperparameter search for T_doc, min_positive_delta, and T_rescue_delta.
+    Evaluate the model using doc-first strategy with hyperparameter search for T_doc and min_positive_delta.
     This function now takes pre-calculated deltas and p0 scores.
     """
     print("Delta and p0 calculation complete. Starting search...")
@@ -181,11 +180,9 @@ def evaluate_docfirst_strategy_search(
     # Generate parameter values to test
     t_doc_values = np.arange(t_doc_range[0], t_doc_range[1] + t_doc_step, t_doc_step).tolist()
     min_delta_values = np.arange(min_delta_range[0], min_delta_range[1] + min_delta_step, min_delta_step).tolist()
-    t_rescue_delta_values = np.arange(t_rescue_delta_range[0], t_rescue_delta_range[1] + t_rescue_delta_step, t_rescue_delta_step).tolist()
     
     print(f"Testing {len(t_doc_values)} T_doc values: {[f'{v:.2f}' for v in t_doc_values[:5]]}...")
     print(f"Testing {len(min_delta_values)} min_delta values: {[f'{v:.2f}' for v in min_delta_values[:5]]}...")
-    print(f"Testing {len(t_rescue_delta_values)} T_rescue_delta values: {[f'{v:.2f}' for v in t_rescue_delta_values[:5]]}...")
 
     # Hyperparameter Search Phase
     print("\n--- Starting Doc-First Strategy Hyperparameter Search ---")
@@ -193,19 +190,17 @@ def evaluate_docfirst_strategy_search(
     best_f1_score = -1.0
     best_t_doc = None
     best_min_delta = None
-    best_t_rescue_delta = None
     best_metrics = {}
     
     # Track best (F1+Recall)/2 combination
     best_f1_recall_avg_score = -1.0
     best_f1_recall_avg_t_doc = None
     best_f1_recall_avg_min_delta = None
-    best_f1_recall_avg_t_rescue_delta = None
     best_f1_recall_avg_metrics = {}
     
     all_combinations_results = {}
 
-    total_combinations = len(t_doc_values) * len(min_delta_values) * len(t_rescue_delta_values)
+    total_combinations = len(t_doc_values) * len(min_delta_values)
     print(f"Total combinations to evaluate: {total_combinations}")
 
     combination_count = 0
@@ -213,91 +208,85 @@ def evaluate_docfirst_strategy_search(
         all_combinations_results[t_doc] = {}
         
         for min_delta in min_delta_values:
-            all_combinations_results[t_doc][min_delta] = {}
+            combination_count += 1
+            print(f"\n[{combination_count}/{total_combinations}] Evaluating T_doc={t_doc:.2f}, min_delta={min_delta:.2f}")
             
-            for t_rescue_delta in t_rescue_delta_values:
-                combination_count += 1
-                print(f"\n[{combination_count}/{total_combinations}] Evaluating T_doc={t_doc:.2f}, min_delta={min_delta:.2f}, T_rescue_delta={t_rescue_delta:.2f}")
-                
-                # Create doc-first strategy with current parameters
-                base_strategy = AdaptiveThresholdStrategy(min_delta_threshold=min_delta)
-                inference_strategy = DocFirstInferenceStrategy(
-                    base_strategy=base_strategy,
-                    T_doc=t_doc,
-                    T_rescue_delta=t_rescue_delta,
-                    hard_gate=False
-                )
-                
-                current_true_labels = []
-                current_predicted_labels = []
+            # Create doc-first strategy with current parameters
+            base_strategy = AdaptiveThresholdStrategy(min_delta_threshold=min_delta)
+            inference_strategy = DocFirstInferenceStrategy(
+                base_strategy=base_strategy,
+                T_doc=t_doc,
+                hard_gate=args.hard_gate
+            )
+            
+            current_true_labels = []
+            current_predicted_labels = []
 
-                for example_with_deltas in all_examples_with_deltas:
-                    if "error" in example_with_deltas:
-                        continue
+            for example_with_deltas in all_examples_with_deltas:
+                if "error" in example_with_deltas:
+                    continue
 
-                    original_example = example_with_deltas["original_data"]
-                    deltas = example_with_deltas["deltas"]
-                    p0 = example_with_deltas["p0"]
-                    n_sentences = example_with_deltas["n_sentences"]
+                original_example = example_with_deltas["original_data"]
+                deltas = example_with_deltas["deltas"]
+                p0 = example_with_deltas["p0"]
+                n_sentences = example_with_deltas["n_sentences"]
 
-                    if not deltas and n_sentences > 0:
-                        predicted_labels_list = ["no"] * n_sentences
-                    elif n_sentences == 0:
-                        predicted_labels_list = []
-                    else:
-                        # Use doc-first strategy
-                        predicted_labels_list = inference_strategy.predict_critical_sentences(
-                            deltas=deltas, 
-                            p0=p0,
-                            min_positive_delta=min_delta
-                        )
-
-                    sentences_data = original_example.get("sentences", [])
-                    for sent_idx, s_data_original in enumerate(sentences_data):
-                        true_label_text = s_data_original.get(LABEL, "no")
-                        true_label_int = 1 if true_label_text == "yes" else 0
-                        current_true_labels.append(true_label_int)
-
-                        pred_label_text = predicted_labels_list[sent_idx] if sent_idx < len(predicted_labels_list) else "no"
-                        pred_label_int = 1 if pred_label_text == "yes" else 0
-                        current_predicted_labels.append(pred_label_int)
-
-                # Calculate metrics for current combination
-                if not current_true_labels:
-                    metrics = {"accuracy": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0, "error": "No labels"}
+                if not deltas and n_sentences > 0:
+                    predicted_labels_list = ["no"] * n_sentences
+                elif n_sentences == 0:
+                    predicted_labels_list = []
                 else:
-                    metrics = {
-                        "accuracy": accuracy_score(current_true_labels, current_predicted_labels),
-                        "precision": precision_score(current_true_labels, current_predicted_labels, zero_division=0),
-                        "recall": recall_score(current_true_labels, current_predicted_labels, zero_division=0),
-                        "f1": f1_score(current_true_labels, current_predicted_labels, zero_division=0)
-                    }
-                
-                all_combinations_results[t_doc][min_delta][t_rescue_delta] = metrics
-                print(f"F1: {metrics['f1']:.4f}, P: {metrics['precision']:.4f}, R: {metrics['recall']:.4f}, Acc: {metrics['accuracy']:.4f}")
+                    # Use doc-first strategy
+                    predicted_labels_list = inference_strategy.predict_critical_sentences(
+                        deltas=deltas, 
+                        p0=p0,
+                        min_positive_delta=min_delta
+                    )
 
-                # Track best F1 (existing logic)
-                if metrics.get("f1", 0.0) > best_f1_score:
-                    best_f1_score = metrics["f1"]
-                    best_t_doc = t_doc
-                    best_min_delta = min_delta
-                    best_t_rescue_delta = t_rescue_delta
-                    best_metrics = metrics
+                sentences_data = original_example.get("sentences", [])
+                for sent_idx, s_data_original in enumerate(sentences_data):
+                    true_label_text = s_data_original.get(LABEL, "no")
+                    true_label_int = 1 if true_label_text == "yes" else 0
+                    current_true_labels.append(true_label_int)
 
-                # Track best (F1+Recall)/2 (new logic)
-                f1_recall_avg = (metrics.get("f1", 0.0) + metrics.get("recall", 0.0)) / 2.0
-                if f1_recall_avg > best_f1_recall_avg_score:
-                    best_f1_recall_avg_score = f1_recall_avg
-                    best_f1_recall_avg_t_doc = t_doc
-                    best_f1_recall_avg_min_delta = min_delta
-                    best_f1_recall_avg_t_rescue_delta = t_rescue_delta
-                    best_f1_recall_avg_metrics = metrics
+                    pred_label_text = predicted_labels_list[sent_idx] if sent_idx < len(predicted_labels_list) else "no"
+                    pred_label_int = 1 if pred_label_text == "yes" else 0
+                    current_predicted_labels.append(pred_label_int)
+
+            # Calculate metrics for current combination
+            if not current_true_labels:
+                metrics = {"accuracy": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0, "error": "No labels"}
+            else:
+                metrics = {
+                    "accuracy": accuracy_score(current_true_labels, current_predicted_labels),
+                    "precision": precision_score(current_true_labels, current_predicted_labels, zero_division=0),
+                    "recall": recall_score(current_true_labels, current_predicted_labels, zero_division=0),
+                    "f1": f1_score(current_true_labels, current_predicted_labels, zero_division=0)
+                }
+            
+            all_combinations_results[t_doc][min_delta] = metrics
+            print(f"F1: {metrics['f1']:.4f}, P: {metrics['precision']:.4f}, R: {metrics['recall']:.4f}, Acc: {metrics['accuracy']:.4f}")
+
+            # Track best F1 (existing logic)
+            if metrics.get("f1", 0.0) > best_f1_score:
+                best_f1_score = metrics["f1"]
+                best_t_doc = t_doc
+                best_min_delta = min_delta
+                best_metrics = metrics
+
+            # Track best (F1+Recall)/2 (new logic)
+            f1_recall_avg = (metrics.get("f1", 0.0) + metrics.get("recall", 0.0)) / 2.0
+            if f1_recall_avg > best_f1_recall_avg_score:
+                best_f1_recall_avg_score = f1_recall_avg
+                best_f1_recall_avg_t_doc = t_doc
+                best_f1_recall_avg_min_delta = min_delta
+                best_f1_recall_avg_metrics = metrics
 
     print("\n--- Search Complete ---")
-    print(f"Best F1 combination: T_doc={best_t_doc:.2f}, min_delta={best_min_delta:.2f}, T_rescue_delta={best_t_rescue_delta:.2f}")
+    print(f"Best F1 combination: T_doc={best_t_doc:.2f}, min_delta={best_min_delta:.2f}")
     print(f"Best F1 metrics: F1={best_metrics.get('f1', 0):.4f}, P={best_metrics.get('precision', 0):.4f}, R={best_metrics.get('recall', 0):.4f}, Acc={best_metrics.get('accuracy', 0):.4f}")
     
-    print(f"\nBest (F1+Recall)/2 combination: T_doc={best_f1_recall_avg_t_doc:.2f}, min_delta={best_f1_recall_avg_min_delta:.2f}, T_rescue_delta={best_f1_recall_avg_t_rescue_delta:.2f}")
+    print(f"\nBest (F1+Recall)/2 combination: T_doc={best_f1_recall_avg_t_doc:.2f}, min_delta={best_f1_recall_avg_min_delta:.2f}")
     print(f"Best (F1+Recall)/2 score: {best_f1_recall_avg_score:.4f}")
     print(f"Best (F1+Recall)/2 metrics: F1={best_f1_recall_avg_metrics.get('f1', 0):.4f}, P={best_f1_recall_avg_metrics.get('precision', 0):.4f}, R={best_f1_recall_avg_metrics.get('recall', 0):.4f}, Acc={best_f1_recall_avg_metrics.get('accuracy', 0):.4f}")
 
@@ -307,18 +296,16 @@ def evaluate_docfirst_strategy_search(
         all_examples_with_deltas=all_examples_with_deltas,
         best_t_doc=best_t_doc,
         best_min_delta=best_min_delta,
-        best_t_rescue_delta=best_t_rescue_delta,
+        hard_gate=args.hard_gate,
         sentence_count_ranges=sentence_count_ranges
     )
 
     final_results = {
         "best_t_doc": best_t_doc,
         "best_min_delta": best_min_delta,
-        "best_t_rescue_delta": best_t_rescue_delta,
         "best_metrics": best_metrics,
         "best_f1_recall_avg_t_doc": best_f1_recall_avg_t_doc,
         "best_f1_recall_avg_min_delta": best_f1_recall_avg_min_delta,
-        "best_f1_recall_avg_t_rescue_delta": best_f1_recall_avg_t_rescue_delta,
         "best_f1_recall_avg_score": best_f1_recall_avg_score,
         "best_f1_recall_avg_metrics": best_f1_recall_avg_metrics,
         "all_combinations_results": all_combinations_results,
@@ -328,8 +315,6 @@ def evaluate_docfirst_strategy_search(
             "t_doc_step": t_doc_step,
             "min_delta_range": min_delta_range,
             "min_delta_step": min_delta_step,
-            "t_rescue_delta_range": t_rescue_delta_range,
-            "t_rescue_delta_step": t_rescue_delta_step,
             "strategy": "doc_first"
         }
     }
@@ -340,7 +325,7 @@ def analyze_performance_by_sentence_count(
     all_examples_with_deltas: List[Dict[str, Any]],
     best_t_doc: float,
     best_min_delta: float,
-    best_t_rescue_delta: float,
+    hard_gate: bool = True,
     sentence_count_ranges: List[Tuple[int, int]] = [(3, 10), (11, 20), (21, 40), (41, float('inf'))]
 ) -> Dict[str, Any]:
     """
@@ -353,8 +338,7 @@ def analyze_performance_by_sentence_count(
     inference_strategy = DocFirstInferenceStrategy(
         base_strategy=base_strategy,
         T_doc=best_t_doc,
-        T_rescue_delta=best_t_rescue_delta,
-        hard_gate=False
+        hard_gate=hard_gate
     )
     
     results_by_range = {}
@@ -443,20 +427,18 @@ def main():
 
     # --- Search and Execution Arguments ---
     parser.add_argument("--output_dir", type=str, default="./results_search", help="Directory to save results")
-    parser.add_argument("--t_doc_min", type=float, default=0.4, help="Minimum value for T_doc search range")
+    parser.add_argument("--t_doc_min", type=float, default=-0.1, help="Minimum value for T_doc search range")
     parser.add_argument("--t_doc_max", type=float, default=0.6, help="Maximum value for T_doc search range")
     parser.add_argument("--t_doc_step", type=float, default=0.01, help="Step size for T_doc search")
     parser.add_argument("--min_delta_min", type=float, default=0.01, help="Minimum value for min_delta search range")
-    parser.add_argument("--min_delta_max", type=float, default=0.25, help="Maximum value for min_delta search range")
+    parser.add_argument("--min_delta_max", type=float, default=0.5, help="Maximum value for min_delta search range")
     parser.add_argument("--min_delta_step", type=float, default=0.01, help="Step size for min_delta search")
-    parser.add_argument("--t_rescue_delta_min", type=float, default=0.15, help="Minimum value for T_rescue_delta search range")
-    parser.add_argument("--t_rescue_delta_max", type=float, default=0.4, help="Maximum value for T_rescue_delta search range")
-    parser.add_argument("--t_rescue_delta_step", type=float, default=0.05, help="Step size for T_rescue_delta search")
     parser.add_argument("--max_length", type=int, default=1930, help="Maximum sequence length for tokenization")
     parser.add_argument("--batch_size", type=int, default=48, help="Batch size for delta calculation inference")
     parser.add_argument("--split", type=float, default=0.9, help="Train/test split ratio")
     parser.add_argument("--heads", type=int, default=8, help="Number of pooling heads for multi-head attention pooling")
     parser.add_argument("--labelf", action="store_true")
+    parser.add_argument("--hard_gate", action="store_false", help="Use soft gate (omit this flag to use hard gate, which is default)")
 
     args = parser.parse_args()
     if args.labelf:
@@ -569,7 +551,6 @@ def main():
     print(f"\nStarting doc-first strategy hyperparameter search...")
     print(f"T_doc range: {args.t_doc_min} to {args.t_doc_max} (step {args.t_doc_step})")
     print(f"Min delta range: {args.min_delta_min} to {args.min_delta_max} (step {args.min_delta_step})")
-    print(f"T_rescue_delta range: {args.t_rescue_delta_min} to {args.t_rescue_delta_max} (step {args.t_rescue_delta_step})")
     
     evaluation_results = evaluate_docfirst_strategy_search(
         all_examples_with_deltas=all_examples_with_deltas,
@@ -577,21 +558,20 @@ def main():
         t_doc_step=args.t_doc_step,
         min_delta_range=(args.min_delta_min, args.min_delta_max),
         min_delta_step=args.min_delta_step,
-        t_rescue_delta_range=(args.t_rescue_delta_min, args.t_rescue_delta_max),
-        t_rescue_delta_step=args.t_rescue_delta_step,
+        args=args,
     )
 
     # --- Save Results ---
-    metrics_path = os.path.join(args.output_dir, "docfirst_search_results.json")
+    metrics_path = os.path.join(args.output_dir, "docfirst_results.json")
     try:
         with open(metrics_path, "w", encoding="utf-8") as f:
             json.dump(evaluation_results, f, indent=2)
         print(f"\nSearch results saved to: {metrics_path}")
         if evaluation_results.get("best_t_doc") is not None:
-            print(f"Best F1 - T_doc: {evaluation_results['best_t_doc']:.2f}, min_delta: {evaluation_results['best_min_delta']:.2f}, T_rescue_delta: {evaluation_results['best_t_rescue_delta']:.2f}")
+            print(f"Best F1 - T_doc: {evaluation_results['best_t_doc']:.2f}, min_delta: {evaluation_results['best_min_delta']:.2f}")
             print(f"Best F1 metrics: {evaluation_results['best_metrics']}")
             
-            print(f"\nBest (F1+Recall)/2 - T_doc: {evaluation_results['best_f1_recall_avg_t_doc']:.2f}, min_delta: {evaluation_results['best_f1_recall_avg_min_delta']:.2f}, T_rescue_delta: {evaluation_results['best_f1_recall_avg_t_rescue_delta']:.2f}")
+            print(f"\nBest (F1+Recall)/2 - T_doc: {evaluation_results['best_f1_recall_avg_t_doc']:.2f}, min_delta: {evaluation_results['best_f1_recall_avg_min_delta']:.2f}")
             print(f"Best (F1+Recall)/2 score: {evaluation_results['best_f1_recall_avg_score']:.4f}")
             print(f"Best (F1+Recall)/2 metrics: {evaluation_results['best_f1_recall_avg_metrics']}")
             
