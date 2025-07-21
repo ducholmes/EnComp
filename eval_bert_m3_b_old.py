@@ -17,7 +17,6 @@ from sklearn.metrics import (
 from tqdm import tqdm
 from model3 import TextProbNet
 
-# Import only doc-first strategy from infer_m3_a. This is for DocFirst but 2 gate. Might have better recall.
 from infer_m3_a import DocFirstInferenceStrategy, AdaptiveThresholdStrategy
 LABEL = "label"
 
