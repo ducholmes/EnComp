@@ -3,7 +3,7 @@ import torch.nn as nn
 from torch.amp import autocast
 from transformers import AutoTokenizer
 import json
-from typing import Dict, Any, List, Tuple, Optional
+from typing import Dict, Any, List, Tuple
 import numpy as np
 import os, sys
 import argparse
@@ -17,7 +17,7 @@ from sklearn.metrics import (
 from tqdm import tqdm
 from model3 import TextProbNet
 
-# Import only doc-first strategy from infer_m3_a. This is for DocFirst with 2 gate. Might have better recall.
+
 from infer_m3_a import DocFirstInferenceStrategy, AdaptiveThresholdStrategy
 LABEL = "label"
 
@@ -72,11 +72,12 @@ def calculate_deltas_and_p0_scores(
                 sentence_to_remove = sentence_texts[sent_idx]
                 temp_full_context = str(full_context_txt)
                 
-                start_index = temp_full_context.find(sentence_to_remove)
-                if start_index != -1:
-                    ctx_minus_i = temp_full_context[:start_index] + temp_full_context[start_index + len(sentence_to_remove):]
-                    ctx_minus_i = ctx_minus_i.strip()
-                else:
+                # Remove ALL occurrences instead of just the first one
+                ctx_minus_i = temp_full_context.replace(sentence_to_remove, "")
+                ctx_minus_i = ctx_minus_i.strip()
+                
+                # Fallback remains the same
+                if ctx_minus_i == temp_full_context:  # Nothing was removed
                     ctx_minus_i = " ".join([s_text for idx, s_text in enumerate(sentence_texts) if idx != sent_idx]).strip()
                 
                 all_texts_to_tokenize.append((question, ctx_minus_i if ctx_minus_i else full_context_txt))

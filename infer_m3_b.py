@@ -341,11 +341,8 @@ def run_enhanced_inference(
             return_tensors="pt",
         )
 
-        if model.__class__.__name__ == "GemmaTextProbNet":
-            micro_bs = 16
-        else:
-            micro_bs = 48
-            
+        micro_bs = 48  # Use a fixed batch size, no GemmaTextProbNet check
+
         input_ids_all = tokenized_inputs["input_ids"]
         attention_all = tokenized_inputs["attention_mask"]
         batched_scores_lst = []

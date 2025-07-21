@@ -129,15 +129,17 @@ def calculate_deltas_for_data(
             if n_sentences == 0:
                 continue
 
+            # Add contexts with each sentence removed (for s_i)
             for sent_idx in range(n_sentences):
                 sentence_to_remove = sentence_texts[sent_idx]
                 temp_full_context = str(full_context_txt)
                 
-                start_index = temp_full_context.find(sentence_to_remove)
-                if start_index != -1:
-                    ctx_minus_i = temp_full_context[:start_index] + temp_full_context[start_index + len(sentence_to_remove):]
-                    ctx_minus_i = ctx_minus_i.strip()
-                else:
+                # Remove ALL occurrences instead of just the first one
+                ctx_minus_i = temp_full_context.replace(sentence_to_remove, "")
+                ctx_minus_i = ctx_minus_i.strip()
+                
+                # Fallback remains the same
+                if ctx_minus_i == temp_full_context:  # Nothing was removed
                     ctx_minus_i = " ".join([s_text for idx, s_text in enumerate(sentence_texts) if idx != sent_idx]).strip()
                 
                 all_texts_to_tokenize.append((question, ctx_minus_i if ctx_minus_i else full_context_txt))
