@@ -1,0 +1,193 @@
+import torch
+import torch.nn as nn
+from torch.amp import autocast
+from transformers import AutoTokenizer
+from typing import List, Tuple
+from spacy.language import Language
+from tqdm import tqdm
+import sys
+from infer_m3_a import DocFirstInferenceStrategy, AdaptiveThresholdStrategy
+
+MAX_LENGTH = 2000
+
+# =====================================================================================
+# Query-Aware Compressor Class
+# =====================================================================================
+
+class QueryAwareCompressor:
+    """
+    Applies a TextProbNet model to compress paragraphs by retaining only sentences
+    classified as critical ('yes') in the context of a given query.
+    """
+    def __init__(
+        self,
+        model: nn.Module,
+        tokenizer: AutoTokenizer,
+        t_doc: float,
+        min_delta_threshold: float,
+        device: torch.device,
+        hard_gate: bool = True,
+        spacy: Language = None
+    ):
+        """
+        Initializes the compressor with a pre-loaded model and inference hyperparameters.
+
+        Args:
+            model (nn.Module): The pre-loaded TextProbNet model.
+            tokenizer (AutoTokenizer): The pre-loaded tokenizer corresponding to the model.
+            t_doc (float): The sigmoid probability threshold for the DocFirstInferenceStrategy.
+            min_delta_threshold (float): The minimum delta for the AdaptiveThresholdStrategy.
+            device (torch.device): The device to run inference on (e.g., torch.device("cuda:0")).
+            hard_gate (bool): If True, disables the soft-gating in DocFirstInferenceStrategy.
+        """
+        self.model = model.to(device).eval()
+        self.tokenizer = tokenizer
+        self.device = device
+        
+        # Initialize the two-stage inference strategy
+        base_strategy = AdaptiveThresholdStrategy(min_delta_threshold=min_delta_threshold)
+        self.inference_strategy = DocFirstInferenceStrategy(
+            base_strategy=base_strategy,
+            T_doc=t_doc,
+            hard_gate=hard_gate
+        )
+        
+        # Load spaCy for sentence splitting
+        self.nlp = spacy
+        print("QueryAwareCompressor initialized successfully.")
+
+    def compress(
+        self,
+        batch_data: List[Tuple[str, List[str]]],
+        infer_bs: int = 24,
+    ) -> List[List[dict]]:
+        """
+        Compresses a batch of documents based on their relevance to corresponding questions.
+
+        Args:
+            batch_data (List[Tuple[str, List[dict]]]): A list of tuples, where each tuple
+                contains a question (str) and a list of paragraph dictionaries (List[dict]) to compress.
+                Each paragraph dict should contain at least 'text', 'score', and 'title' keys.
+            infer_bs (int): Micro-batch size for model inference to manage VRAM.
+
+        Returns:
+            List[List[dict]]: A list of lists of compressed paragraph dictionaries. The outer list corresponds
+                to the input batch, and each inner list contains the compressed versions of the
+                original paragraph dictionaries with preserved metadata.
+        """
+        if not batch_data:
+            return []
+
+        all_texts_to_tokenize = []
+        # Maps a flat index in all_texts_to_tokenize back to its origin.
+        # Format: (batch_item_idx, paragraph_idx, context_type, original_sentences, original_paragraph_data)
+        # context_type: 0 for full context (s0), or `sent_idx + 1` for context with a sentence removed.
+        batch_map = []
+        
+        print("Preparing batches for inference...")
+        for batch_item_idx, (question, paragraphs) in enumerate(batch_data):
+            for paragraph_idx, paragraph_data in enumerate(paragraphs):
+                # Decompose paragraph into sentences
+                paragraph_text = paragraph_data['text']
+                doc = self.nlp(paragraph_text)
+                sentences = [sent.text.strip() for sent in doc.sents if sent.text.strip()]
+                n_sentences = len(sentences)
+
+                if n_sentences == 0:
+                    continue
+                
+                # Add the full context (for p0 and s0)
+                all_texts_to_tokenize.append((question, paragraph_text))
+                batch_map.append((batch_item_idx, paragraph_idx, 0, sentences, paragraph_data))
+
+                # Add contexts with each sentence removed (for s_i)
+                for sent_idx in range(n_sentences):
+                    removed_sent = sentences[sent_idx]
+                    ctx_minus_i = paragraph_text.replace(removed_sent, "").replace("  ", " ").strip()
+                    all_texts_to_tokenize.append((question, ctx_minus_i if ctx_minus_i else paragraph_text))
+                    batch_map.append((batch_item_idx, paragraph_idx, sent_idx + 1, sentences, paragraph_data))
+
+        if not all_texts_to_tokenize:
+            return [[{**paragraph_data, 'text': ""} for paragraph_data in paragraphs] for _, paragraphs in batch_data]
+
+        # --- Perform Model Inference ---
+        print(f"Tokenizing and running inference on {len(all_texts_to_tokenize)} sequences...")
+        tokenized_inputs = self.tokenizer(
+            all_texts_to_tokenize,
+            padding="longest", truncation=True, max_length=MAX_LENGTH, return_tensors="pt"
+        )
+        
+        all_scores = []
+        use_bfloat16 = self.device.type == 'cuda'
+        with torch.inference_mode():
+            for i in tqdm(range(0, tokenized_inputs.input_ids.size(0), infer_bs), desc="Inference", file=sys.stdout):
+                ids = tokenized_inputs["input_ids"][i : i + infer_bs].to(self.device)
+                mask = tokenized_inputs["attention_mask"][i : i + infer_bs].to(self.device)
+                
+                with autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_bfloat16):
+                    model_output = self.model(input_ids=ids, attention_mask=mask)
+                    scores = model_output[0] if isinstance(model_output, (list, tuple)) else model_output
+                all_scores.append(scores.cpu().float())
+        
+        batched_scores = torch.cat(all_scores, dim=0).tolist()
+
+        # --- Reconstruct scores and deltas for each paragraph ---
+        scores_by_paragraph = {} # Key: (batch_item_idx, paragraph_idx), Value: {context_type: score}
+        paragraph_data_map = {} # Key: (batch_item_idx, paragraph_idx), Value: original_paragraph_data
+        
+        for i, score in enumerate(batched_scores):
+            batch_item_idx, paragraph_idx, context_type, _, original_paragraph_data = batch_map[i]
+            key = (batch_item_idx, paragraph_idx)
+            if key not in scores_by_paragraph:
+                scores_by_paragraph[key] = {}
+                paragraph_data_map[key] = original_paragraph_data
+            scores_by_paragraph[key][context_type] = score
+
+        # --- Apply strategy and compress ---
+        print("Applying compression strategy...")
+        final_compressed_data = [[] for _ in batch_data]
+        processed_paragraphs = set()
+
+        for i in range(len(batched_scores)):
+            batch_item_idx, paragraph_idx, _, sentences, original_paragraph_data = batch_map[i]
+            key = (batch_item_idx, paragraph_idx)
+
+            if key in processed_paragraphs:
+                continue
+
+            n_sentences = len(sentences)
+            paragraph_scores = scores_by_paragraph.get(key)
+
+            if not paragraph_scores or 0 not in paragraph_scores:
+                # Error case - preserve original structure with empty text
+                compressed_paragraph = {**original_paragraph_data, 'text': ""}
+                final_compressed_data[batch_item_idx].append(compressed_paragraph)
+                processed_paragraphs.add(key)
+                continue
+
+            p0 = paragraph_scores[0]
+            deltas = {}
+            for sent_idx in range(n_sentences):
+                s_i = paragraph_scores.get(sent_idx + 1)
+                if s_i is not None:
+                    deltas[sent_idx] = p0 - s_i
+            
+            # Get 'yes'/'no' labels for each sentence
+            predicted_labels = self.inference_strategy.predict_critical_sentences(deltas=deltas, p0=p0)
+            
+            # Concatenate 'yes' sentences
+            critical_sentences = [
+                sentences[i] for i, label in enumerate(predicted_labels) if label == "yes"
+            ]
+            compressed_text = " ".join(critical_sentences)
+            
+            # Create compressed paragraph with preserved metadata
+            compressed_paragraph = {**original_paragraph_data, 'text': compressed_text}
+            
+            # Ensure list is correct size before assignment
+            while len(final_compressed_data[batch_item_idx]) <= paragraph_idx:
+                final_compressed_data[batch_item_idx].append({})
+            final_compressed_data[batch_item_idx][paragraph_idx] = compressed_paragraph
+            processed_paragraphs.add(key)
+
+        return final_compressed_data

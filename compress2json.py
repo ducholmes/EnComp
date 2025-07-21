@@ -1,9 +1,18 @@
 import json
 import argparse
+import os
 import time
 import spacy
+import torch
+import torch.nn as nn
 from typing import List, Dict, Any, Tuple
 from collections import defaultdict
+
+from transformers import AutoTokenizer
+
+from model3 import TextProbNet
+from compress import QueryAwareCompressor
+
 
 # Load spaCy model for sentence segmentation
 nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
@@ -185,7 +194,7 @@ def create_grouped_segment(segments: List[Dict]) -> Dict:
     """Create a single segment from a group of segments."""
     if not segments:
         return None
-    
+
     # Combine texts with appropriate separators
     combined_text = ""
     for i, segment in enumerate(segments):
@@ -196,10 +205,10 @@ def create_grouped_segment(segments: List[Dict]) -> Dict:
             else:
                 combined_text += ".\n"
         combined_text += segment['text']
-    
+
     # Use the highest score among grouped segments
     max_score = max(float(seg['score']) for seg in segments)
-    
+
     return {
         'title': segments[0]['title'],  # Use first title or could combine
         'text': combined_text,
@@ -207,66 +216,62 @@ def create_grouped_segment(segments: List[Dict]) -> Dict:
         'hasanswer': any(seg['hasanswer'] for seg in segments)
     }
 
-def mock_compression_function(batch_data: List[Tuple[str, List[Dict]]]) -> List[List[Dict]]:
-    """Mock query-aware compression function - placeholder for actual implementation.
-    
-    Args:
-        batch_data: List of (question, processed_segments) tuples
-        
-    Returns:
-        List of compressed segments for each question in the batch
-    """
-    # This is a placeholder - just return the segments with a "compressed" marker
-    batch_results = []
-    
-    for question, segments in batch_data:
-        compressed_segments = []
-        for segment in segments:
-            compressed_segment = segment.copy()
-            compressed_segment['text'] = f"{segment['text']}"
-            compressed_segments.append(compressed_segment)
-        batch_results.append(compressed_segments)
-    
-    return batch_results
 
-def compress_contexts_batch(questions_data: List[Dict], k: int, batch_size: int) -> List[Dict]:
+def compress_contexts_batch(
+    questions_data: List[Dict],
+    k: int,
+    batch_size: int,
+    model: nn.Module,
+    tokenizer: AutoTokenizer,
+    device: torch.device,
+) -> List[Dict]:
     """Main function to compress contexts for multiple questions in batches."""
+    # Initialize the compressor
+    compressor = QueryAwareCompressor(
+        model=model,
+        tokenizer=tokenizer,
+        t_doc=0.22,
+        min_delta_threshold=0.01,
+        device=device,
+        hard_gate=True,
+        spacy=nlp
+    )
     all_results = []
-    
+
     # Process preprocessing for all questions first
     preprocessed_data = []
     for question_data in questions_data:
         # Extract top k contexts
         top_k_contexts = question_data['ctxs'][:k]
-        
+
         # Step 1: Merge overlapping segments with same title
         merged_segments = merge_overlapping_segments(top_k_contexts)
-        
+
         # Step 2: Group short segments and separate long segments
         processed_segments = group_short_segments(merged_segments)
-        
+
         preprocessed_data.append((question_data['question'], processed_segments, question_data))
-    
+
     # Process in batches for compression
     compression_start = time.time()
     for i in range(0, len(preprocessed_data), batch_size):
         batch = preprocessed_data[i:i + batch_size]
-        
+
         # Prepare batch data for compression function
         batch_compression_input = [(question, segments) for question, segments, _ in batch]
-        
-        # Step 3: Apply compression function (mock) - query-aware batch processing
-        batch_compressed_results = mock_compression_function(batch_compression_input)
-        
+
+        # Step 3: Apply compression function - query-aware batch processing
+        batch_compressed_results = compressor.compress(batch_compression_input, infer_bs=batch_size)
+
         # Step 4: Process each result in the batch
         for j, (question, _, original_data) in enumerate(batch):
             compressed_segments = batch_compressed_results[j]
-            
+
             # Sort by score (high to low) and combine
             compressed_segments.sort(key=lambda x: float(x['score']), reverse=True)
-            
+
             final_document = "\n".join(segment['text'] for segment in compressed_segments)
-            
+
             # Return result with answer preserved
             result = {
                 'question': original_data['question'],
@@ -283,14 +288,42 @@ def compress_contexts_batch(questions_data: List[Dict], k: int, batch_size: int)
     print(f"Avg compression time per question: {avg_compress_time*1000:.4f} ms")
     return all_results
 
+
 def main():
     parser = argparse.ArgumentParser(description='Compress context segments for questions')
     parser.add_argument('--input', '-i', required=True, help='Input JSON file')
     parser.add_argument('--output', '-o', required=True, help='Output JSON file')
     parser.add_argument('--k', '-k', type=int, default=10, help='Top k contexts to process')
-    parser.add_argument('--batch_size', '-b', type=int, default=8, help='Batch size for processing')
-    
+    parser.add_argument('--batch_size', '-b', type=int, default=48, help='Batch size for processing')
+    parser.add_argument('--model_path', '-m', required=True, help='Path to the model directory')
+
     args = parser.parse_args()
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+
+    # Load tokenizer
+    tokenizer_path = args.model_path
+    print(f"Loading tokenizer from: {tokenizer_path}")
+    try:
+        config_path = os.path.join(args.model_path, "custom_config.json")
+        with open(config_path, "r") as f:
+            model_config = json.load(f)
+        base_model_name = model_config["model_name"]
+        tokenizer = AutoTokenizer.from_pretrained(base_model_name)
+    except Exception as e:
+        print(f"Error loading tokenizer: {e}. Ensure tokenizer files are present and config is correct.")
+        raise e
+    # Load model
+    try:
+        model = TextProbNet.from_pretrained(args.model_path, num_pooling_heads=8)
+        model_arch_name = model.__class__.__name__
+        print(f"Model loaded successfully: {model_arch_name}")
+        model.to(device)
+        model.eval()
+    except Exception as e:
+        print(f"Error: Could not load model from {args.model_path}. {e}")
+        raise e
     
     # Load input data
     questions = []
@@ -302,7 +335,7 @@ def main():
     
     # Process all questions in batches
     print(f"Processing {len(questions)} questions with batch size {args.batch_size}...")
-    results = compress_contexts_batch(questions, args.k, args.batch_size)
+    results = compress_contexts_batch(questions, args.k, args.batch_size, model, tokenizer, device)
     
     # Save output
     with open(args.output, 'w') as f:
