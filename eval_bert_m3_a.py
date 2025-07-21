@@ -53,31 +53,31 @@ def get_strategy_instance(strategy_name: str, strategy_specific_kwargs: Optional
     else:
         raise ValueError(f"Unknown strategy: {strategy_name}")
 
-def load_deltas_from_pickle(pickle_path: str) -> List[Dict[str, Any]]:
+def load_deltas_from_pickle(scores_in: str) -> List[Dict[str, Any]]:
     """
     Load pre-computed deltas from a pickle file.
     """
-    print(f"Loading pre-computed deltas from: {pickle_path}")
+    print(f"Loading pre-computed deltas from: {scores_in}")
     try:
-        with open(pickle_path, 'rb') as f:
+        with open(scores_in, 'rb') as f:
             deltas_data = pickle.load(f)
         print(f"Successfully loaded {len(deltas_data)} examples with pre-computed deltas")
         return deltas_data
     except FileNotFoundError:
-        print(f"Error: Pickle file not found at {pickle_path}")
+        print(f"Error: Pickle file not found at {scores_in}")
         raise
     except Exception as e:
         print(f"Error loading pickle file: {e}")
         raise
 
-def save_deltas_to_pickle(deltas_data: List[Dict[str, Any]], pickle_path: str) -> None:
+def save_deltas_to_pickle(deltas_data: List[Dict[str, Any]], scores_in: str) -> None:
     """
     Save computed deltas to a pickle file for future reuse.
     """
-    print(f"Saving deltas to pickle file: {pickle_path}")
+    print(f"Saving deltas to pickle file: {scores_in}")
     try:
-        os.makedirs(os.path.dirname(pickle_path), exist_ok=True)
-        with open(pickle_path, 'wb') as f:
+        os.makedirs(os.path.dirname(scores_in), exist_ok=True)
+        with open(scores_in, 'wb') as f:
             pickle.dump(deltas_data, f)
         print(f"Successfully saved deltas for {len(deltas_data)} examples")
     except Exception as e:
@@ -422,11 +422,11 @@ def main():
     parser.add_argument("--data_path", type=str, help="Path to the input JSON data file")
     
     # Pickle file option (alternative to model_path + data_path)
-    parser.add_argument("--pickle_path", type=str, help="Path to pickle file with pre-computed deltas")
+    parser.add_argument("--scores_in", type=str, help="Path to pickle file with pre-computed deltas")
     
     # Output and pickle save options
     parser.add_argument("--output_dir", type=str, default="./results_search", help="Directory to save results")
-    parser.add_argument("--save_pickle", type=str, help="Path to save computed deltas as pickle file")
+    parser.add_argument("--scores_out", type=str, help="Path to save computed deltas as pickle file")
     
     # Search parameters
     parser.add_argument("--min_delta_min", type=float, default=0.000, help="Minimum value for min_delta search range")
@@ -444,11 +444,11 @@ def main():
     args = parser.parse_args()
     
     # Validate input arguments
-    if not args.pickle_path and (not args.model_path or not args.data_path):
-        parser.error("Either --pickle_path OR both --model_path and --data_path must be provided")
+    if not args.scores_in and (not args.model_path or not args.data_path):
+        parser.error("Either --scores_in OR both --model_path and --data_path must be provided")
     
-    if args.pickle_path and (args.model_path or args.data_path):
-        print("Warning: Both pickle_path and model_path/data_path provided. Using pickle_path and ignoring model inference.")
+    if args.scores_in and (args.model_path or args.data_path):
+        print("Warning: Both scores_in and model_path/data_path provided. Using scores_in and ignoring model inference.")
     
     if args.labelf:
         global LABEL
@@ -473,9 +473,9 @@ def main():
             print(f"Warning: Error loading strategy_configs_json: {e}. Using default strategy parameters.")
 
     # Path 1: Load pre-computed deltas from pickle file
-    if args.pickle_path:
+    if args.scores_in:
         print("=== Using Pre-computed Deltas from Pickle File ===")
-        all_examples_with_deltas = load_deltas_from_pickle(args.pickle_path)
+        all_examples_with_deltas = load_deltas_from_pickle(args.scores_in)
         
     # Path 2: Compute deltas from model and data
     else:
@@ -553,8 +553,8 @@ def main():
         print("Delta calculation complete.")
         
         # Save deltas to pickle file if requested
-        if args.save_pickle:
-            save_deltas_to_pickle(all_examples_with_deltas, args.save_pickle)
+        if args.scores_out:
+            save_deltas_to_pickle(all_examples_with_deltas, args.scores_out)
 
     # Strategy evaluation phase (common for both paths)
     print(f"\nStarting strategy and min_delta search...")
