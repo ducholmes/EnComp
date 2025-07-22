@@ -69,8 +69,7 @@ class LlamaBatchProcessor:
             Formatted prompt string.
         """
         messages = [
-            {"role": "system", "content": "You are a helpful assistant that answers questions with the provided context (maybe insufficient). Answer concisely."},
-            {"role": "user", "content": f"Context: ```{context}```\nQuestion: {question}\nAnswer:"}
+            {"role": "user", "content": f"Context information is below: ```{context}```\n\nGiven the context information and not prior knowledge, answer the query. Do not provide any explanation.\nQuestion: `{question}`\nAnswer:"}
         ]
         
         return self.tokenizer.apply_chat_template(
@@ -82,7 +81,7 @@ class LlamaBatchProcessor:
     def process_batch(self, prompts: List[str],
                  batch_size: int = 32,  # Add batch_size parameter
                  max_new_tokens: int = 50,
-                 temperature: float = 0.6,
+                 temperature: float = 0.1,
                  top_p: float = 0.9,
                  do_sample: bool = True) -> List[str]:
         """
