@@ -69,7 +69,7 @@ class LlamaBatchProcessor:
             Formatted prompt string.
         """
         messages = [
-            {"role": "user", "content": f"Context information is below: ```{context}```\n\nGiven the context information and not prior knowledge, answer the query. Do not provide any explanation.\nQuestion: `{question}`\nAnswer:"}
+            {"role": "user", "content": f"Context information is: ```{context}```\n\nGiven the context (might not be sufficient), answer the query without any explanation.\nQuery: `{question}`\nAnswer:"}
         ]
         
         return self.tokenizer.apply_chat_template(
@@ -80,9 +80,9 @@ class LlamaBatchProcessor:
 
     def process_batch(self, prompts: List[str],
                  batch_size: int = 32,  # Add batch_size parameter
-                 max_new_tokens: int = 50,
+                 max_new_tokens: int = 60,
                  temperature: float = 0.1,
-                 top_p: float = 0.9,
+                 top_p: float = 1.0,
                  do_sample: bool = True) -> List[str]:
         """
         Process multiple prompts in smaller batches to manage VRAM.

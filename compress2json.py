@@ -224,14 +224,16 @@ def compress_contexts_batch(
     model: nn.Module,
     tokenizer: AutoTokenizer,
     device: torch.device,
+    t_doc: float = 0.22,
+    min_delta: float = 0.01,
 ) -> List[Dict]:
     """Main function to compress contexts for multiple questions in batches."""
     # Initialize the compressor
     compressor = QueryAwareCompressor(
         model=model,
         tokenizer=tokenizer,
-        t_doc=0.22,
-        min_delta_threshold=0.01,
+        t_doc=t_doc,
+        min_delta_threshold=min_delta,
         device=device,
         hard_gate=True,
         spacy=nlp
@@ -296,6 +298,8 @@ def main():
     parser.add_argument('--k', '-k', type=int, default=10, help='Top k contexts to process')
     parser.add_argument('--batch_size', '-b', type=int, default=48, help='Batch size for processing')
     parser.add_argument('--model_path', '-m', required=True, help='Path to the model directory')
+    parser.add_argument('--t_doc', type=float, default=0.22, help='t_doc for document compression')
+    parser.add_argument('--min_delta', type=float, default=0.01, help='Minimum delta for compression')
 
     args = parser.parse_args()
 
@@ -324,7 +328,7 @@ def main():
     except Exception as e:
         print(f"Error: Could not load model from {args.model_path}. {e}")
         raise e
-    
+
     # Load input data
     questions = []
     with open(args.input, 'r') as f:
@@ -332,15 +336,24 @@ def main():
             line = line.strip()
             if line:  # Skip empty lines
                 questions.append(json.loads(line))
-    
+
     # Process all questions in batches
     print(f"Processing {len(questions)} questions with batch size {args.batch_size}...")
-    results = compress_contexts_batch(questions, args.k, args.batch_size, model, tokenizer, device)
-    
+    results = compress_contexts_batch(
+        questions,
+        args.k,
+        args.batch_size,
+        model,
+        tokenizer,
+        device,
+        t_doc=args.t_doc,
+        min_delta=args.min_delta,
+    )
+
     # Save output
     with open(args.output, 'w') as f:
         json.dump(results, f, indent=2)
-    
+
     print(f"Completed processing {len(results)} questions")
     print(f"Output saved to {args.output}")
 
