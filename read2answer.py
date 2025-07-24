@@ -14,7 +14,7 @@ warnings.filterwarnings("ignore")
 
 class LlamaBatchProcessor:
     def __init__(self, model_name: str = "meta-llama/Meta-Llama-3.1-8B-Instruct",
-                 device: str = "auto", max_length: int = 2048):
+                 device: str = "auto", max_length: int = 8192):
         """
         Initialize the Llama model with memory-efficient settings.
         
