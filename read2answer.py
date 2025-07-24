@@ -14,21 +14,35 @@ warnings.filterwarnings("ignore")
 
 class LlamaBatchProcessor:
     def __init__(self, model_name: str = "meta-llama/Meta-Llama-3.1-8B-Instruct",
-                 device: str = "auto", max_length: int = 8192):
+                 device: str = "auto", max_length: int = 8192, use_fullprec: bool = False):
         """
-        Initialize the Llama model with memory-efficient settings.
+        Initialize the Llama model with memory-efficient settings and multi-GPU support.
         
         Args:
             model_name: HuggingFace model identifier
             device: Device to use ("auto", "cuda", "cpu")
             max_length: Maximum sequence length
+            use_full_precision: Use float32 instead of bfloat16
         """
         self.model_name = model_name
         self.max_length = max_length
-        self.device = device if device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
+        self.use_full_precision = use_fullprec
+        
+        # Determine device and multi-GPU setup
+        if device == "auto":
+            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        else:
+            self.device = device
+            
+        # Check for multi-GPU setup
+        self.num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        self.use_multi_gpu = self.num_gpus > 1 and self.device == "cuda"
         
         print(f"Loading model: {model_name}")
         print(f"Using device: {self.device}")
+        if self.use_multi_gpu:
+            print(f"Multi-GPU setup detected: {self.num_gpus} GPUs available")
+        print(f"Precision: {'float32' if use_fullprec else 'bfloat16'}")
         
         # Load tokenizer
         self.tokenizer = AutoTokenizer.from_pretrained(
@@ -40,14 +54,25 @@ class LlamaBatchProcessor:
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         
+        # Set torch dtype based on precision setting
+        torch_dtype = torch.float32 if use_fullprec else torch.bfloat16
+        
+        # Configure device_map for multi-GPU or single GPU
+        if self.use_multi_gpu:
+            device_map = "auto"  # Automatically distribute across GPUs
+        elif self.device == "cuda":
+            device_map = {"": 0}  # Use first GPU
+        else:
+            device_map = {"": "cpu"}
+        
         # Load model
         self.model = AutoModelForCausalLM.from_pretrained(
             model_name,
-            torch_dtype=torch.bfloat16,
-            device_map="auto",
+            torch_dtype=torch_dtype,
+            device_map=device_map,
             trust_remote_code=True,
             low_cpu_mem_usage=True,
-            attn_implementation="flash_attention_2" if torch.cuda.is_available() else "eager"
+            attn_implementation="flash_attention_2" if torch.cuda.is_available() and not use_fullprec else "eager"
         )
         
         self.model.gradient_checkpointing_enable()
@@ -55,7 +80,11 @@ class LlamaBatchProcessor:
         
         print("Model loaded successfully!")
         if torch.cuda.is_available():
-            print(f"GPU Memory allocated: {torch.cuda.memory_allocated() / 1024**3:.2f} GB")
+            if self.use_multi_gpu:
+                for i in range(self.num_gpus):
+                    print(f"GPU {i} Memory allocated: {torch.cuda.memory_allocated(i) / 1024**3:.2f} GB")
+            else:
+                print(f"GPU Memory allocated: {torch.cuda.memory_allocated() / 1024**3:.2f} GB")
 
     def format_prompt(self, question: str, context: str) -> str:
         """
@@ -79,13 +108,13 @@ class LlamaBatchProcessor:
         )
 
     def process_batch(self, prompts: List[str],
-                 batch_size: int = 32,  # Add batch_size parameter
+                 batch_size: int = 32,
                  max_new_tokens: int = 60,
                  temperature: float = 0.1,
                  top_p: float = 1.0,
                  do_sample: bool = True) -> List[str]:
         """
-        Process multiple prompts in smaller batches to manage VRAM.
+        Process multiple prompts in smaller batches to manage VRAM across multiple GPUs.
         
         Args:
             prompts: List of input prompts.
@@ -118,12 +147,31 @@ class LlamaBatchProcessor:
                 truncation=True,
                 max_length=self.max_length,
                 add_special_tokens=False
-            ).to(self.device)
+            )
+            
+            # Move inputs to appropriate device
+            if self.use_multi_gpu:
+                # For multi-GPU, the model will handle device placement
+                inputs = inputs.to(self.device)
+            else:
+                inputs = inputs.to(self.device)
             
             start_time = time.time()
             
             with torch.no_grad():
-                with torch.autocast(device_type=self.device.split(':')[0], dtype=torch.bfloat16):
+                # Use autocast only if not using full precision and on CUDA
+                if not self.use_full_precision and torch.cuda.is_available():
+                    with torch.autocast(device_type=self.device.split(':')[0], dtype=torch.bfloat16):
+                        outputs = self.model.generate(
+                            **inputs,
+                            max_new_tokens=max_new_tokens,
+                            temperature=temperature,
+                            top_p=top_p,
+                            do_sample=do_sample,
+                            pad_token_id=self.tokenizer.pad_token_id,
+                            eos_token_id=self.tokenizer.eos_token_id
+                        )
+                else:
                     outputs = self.model.generate(
                         **inputs,
                         max_new_tokens=max_new_tokens,
@@ -147,7 +195,11 @@ class LlamaBatchProcessor:
             
             # Clear cache after each batch to free VRAM
             if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+                if self.use_multi_gpu:
+                    for gpu_id in range(self.num_gpus):
+                        torch.cuda.empty_cache()
+                else:
+                    torch.cuda.empty_cache()
             
             print(f"Batch completed in {batch_time:.3f} seconds")
         
@@ -155,15 +207,25 @@ class LlamaBatchProcessor:
         print(f"Average time per prompt: {total_time/len(prompts):.3f} seconds")
         
         if torch.cuda.is_available():
-            print(f"GPU Memory used: {torch.cuda.memory_allocated() / 1024**3:.2f} GB")
+            if self.use_multi_gpu:
+                for i in range(self.num_gpus):
+                    print(f"GPU {i} Memory used: {torch.cuda.memory_allocated(i) / 1024**3:.2f} GB")
+            else:
+                print(f"GPU Memory used: {torch.cuda.memory_allocated() / 1024**3:.2f} GB")
         
         return all_responses
 
     def clear_cache(self):
         """Clear GPU cache to free memory."""
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            print("GPU cache cleared")
+            if self.use_multi_gpu:
+                for gpu_id in range(self.num_gpus):
+                    with torch.cuda.device(gpu_id):
+                        torch.cuda.empty_cache()
+                print(f"GPU cache cleared for {self.num_gpus} GPUs")
+            else:
+                torch.cuda.empty_cache()
+                print("GPU cache cleared")
 
 def normalize_answer(s):
     """Normalize answer using DPR-style normalization (improved from SQuAD)."""
@@ -270,13 +332,18 @@ def extract_ground_truths(qa_data):
 def main():
     parser = argparse.ArgumentParser(description="Run Llama-3.1 for Q&A and evaluate with multi-answer support.")
     parser.add_argument("input_json", type=str, help="Path to the input JSON file.")
-    parser.add_argument("--model_name", type=str, default="meta-llama/Meta-Llama-3.1-8B-Instruct", help="HuggingFace model identifier.")
-    parser.add_argument("--device", type=str, default="cuda", help="Device to use ('auto', 'cuda', 'cpu').")
+    parser.add_argument("--model_name", "-m", type=str, default="meta-llama/Meta-Llama-3.1-8B-Instruct", help="HuggingFace model identifier.")
+    parser.add_argument("--device", type=str, default="auto", help="Device to use ('auto', 'cuda', 'cpu').")
     parser.add_argument("--batch_size", "-b", type=int, default=48, help="Batch size for processing prompts.")
     parser.add_argument("--output_file", type=str, default=None, help="Path to save the results.")
+    parser.add_argument("--full_precision", "-f", action="store_true", help="Use float32 instead of bfloat16 for full precision.")
     args = parser.parse_args()
 
-    processor = LlamaBatchProcessor(model_name=args.model_name, device=args.device)
+    processor = LlamaBatchProcessor(
+        model_name=args.model_name, 
+        device=args.device, 
+        use_fullprec=args.full_precision
+    )
 
     with open(args.input_json, 'r') as f:
         qa_data = json.load(f)
