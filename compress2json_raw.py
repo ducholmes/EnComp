@@ -163,7 +163,7 @@ def group_short_segments(segments: List[Dict]) -> List[Dict]:
         
         segment_sentences = count_sentences(segment['text'])
         
-        if current_sentence_count + segment_sentences <= 20:
+        if current_sentence_count + segment_sentences <= 15:
             current_group.append(segment)
             current_sentence_count += segment_sentences
         else:
@@ -289,6 +289,7 @@ def main():
     parser.add_argument('--output', '-o', required=True, help='Output JSON file')
     parser.add_argument('--k', '-k', type=int, default=10, help='Top k contexts to process')
     parser.add_argument('--batch_size', '-b', type=int, default=8, help='Batch size for processing')
+    parser.add_argument('--model', '-m', type=str, help='just here to match original script, not used')
     
     args = parser.parse_args()
     

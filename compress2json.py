@@ -172,7 +172,7 @@ def group_short_segments(segments: List[Dict]) -> List[Dict]:
         
         segment_sentences = count_sentences(segment['text'])
         
-        if current_sentence_count + segment_sentences <= 20:
+        if current_sentence_count + segment_sentences <= 15:
             current_group.append(segment)
             current_sentence_count += segment_sentences
         else:

@@ -9,6 +9,7 @@ from collections import Counter
 import regex
 import string
 import unicodedata
+from tqdm import tqdm
 
 warnings.filterwarnings("ignore")
 
@@ -136,9 +137,8 @@ class LlamaBatchProcessor:
         total_time = 0
         
         # Process in smaller batches
-        for i in range(0, len(prompts), batch_size):
+        for i in tqdm(range(0, len(prompts), batch_size), desc="Processing batches", leave=False):
             batch_prompts = prompts[i:i + batch_size]
-            print(f"Processing batch {i//batch_size + 1}/{(len(prompts) + batch_size - 1)//batch_size} ({len(batch_prompts)} prompts)...")
             
             inputs = self.tokenizer(
                 batch_prompts,
@@ -200,8 +200,6 @@ class LlamaBatchProcessor:
                         torch.cuda.empty_cache()
                 else:
                     torch.cuda.empty_cache()
-            
-            print(f"Batch completed in {batch_time:.3f} seconds")
         
         print(f"All batches completed in {total_time:.3f} seconds")
         print(f"Average time per prompt: {total_time/len(prompts):.3f} seconds")
