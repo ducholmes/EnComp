@@ -99,13 +99,13 @@ class LlamaBatchProcessor:
             Formatted prompt string.
         """
         messages = [
-            {"role": "user", "content": f"Context information is: ```{context}```\n\nGiven the context (might not be sufficient), answer the query without any explanation.\nQuery: `{question}`\nAnswer:"}
+            {"role": "user", "content": f"Context information is: ```{context}```\n\nGiven provided context (might not be sufficient for below query), answer the query without any explanation.\nQuery: `{question}`\nAnswer:"}
         ]
         
         return self.tokenizer.apply_chat_template(
             messages, 
             tokenize=False, 
-            add_generation_prompt=True
+            add_generation_prompt=True,
         )
 
     def process_batch(self, prompts: List[str],
