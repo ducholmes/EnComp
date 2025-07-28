@@ -434,7 +434,7 @@ def main():
     parser.add_argument("--min_delta_min", type=float, default=0.01, help="Minimum value for min_delta search range")
     parser.add_argument("--min_delta_max", type=float, default=0.5, help="Maximum value for min_delta search range")
     parser.add_argument("--min_delta_step", type=float, default=0.01, help="Step size for min_delta search")
-    parser.add_argument("--max_length", type=int, default=1930, help="Maximum sequence length for tokenization")
+    parser.add_argument("--max_length", type=int, default=2048, help="Maximum sequence length for tokenization")
     parser.add_argument("--batch_size", type=int, default=48, help="Batch size for delta calculation inference")
     parser.add_argument("--split", type=float, default=0.9, help="Train/test split ratio")
     parser.add_argument("--heads", type=int, default=8, help="Number of pooling heads for multi-head attention pooling")

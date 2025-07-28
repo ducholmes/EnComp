@@ -432,11 +432,11 @@ def main():
     
     # Search parameters
     parser.add_argument("--min_delta_min", type=float, default=0.000, help="Minimum value for min_delta search range")
-    parser.add_argument("--min_delta_max", type=float, default=0.030, help="Maximum value for min_delta search range")
-    parser.add_argument("--min_delta_steps", type=int, default=31, help="Number of min_delta values to test")
+    parser.add_argument("--min_delta_max", type=float, default=0.500, help="Maximum value for min_delta search range")
+    parser.add_argument("--min_delta_steps", type=int, default=51, help="Number of min_delta values to test")
     
     # Model parameters
-    parser.add_argument("--max_length", type=int, default=1930, help="Maximum sequence length for tokenization")
+    parser.add_argument("--max_length", type=int, default=2048, help="Maximum sequence length for tokenization")
     parser.add_argument("--batch_size", type=int, default=48, help="Batch size for delta calculation inference")
     parser.add_argument("--split", type=float, default=0.9)
     parser.add_argument("--strategy_configs_json", type=str, default=None, help="JSON string or path to JSON file with configurations")
