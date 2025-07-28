@@ -27,7 +27,7 @@ def merge_short_samples(samples):
             # Calculate total sentences in short samples
             total_sentences = sum(len(s['sentences']) for s in short_samples)
             
-            if total_sentences <= 19:
+            if total_sentences <= 16:
                 # Merge all short samples into one
                 merged_context = '\n'.join(s['full_context'] for s in short_samples)
                 merged_sentences = []
