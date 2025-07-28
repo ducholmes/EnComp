@@ -292,8 +292,6 @@ def evaluate_docfirst_strategy_search(
         if t_doc not in all_combinations_results:
             all_combinations_results[t_doc] = {}
         all_combinations_results[t_doc][min_delta] = metrics
-        
-        print(f"T_doc={t_doc:.2f}, min_delta={min_delta:.2f} - F1: {metrics['f1']:.4f}, P: {metrics['precision']:.4f}, R: {metrics['recall']:.4f}, Acc: {metrics['accuracy']:.4f}")
 
         # Track best F1 (existing logic)
         if metrics.get("f1", 0.0) > best_f1_score:
