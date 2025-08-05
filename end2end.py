@@ -12,6 +12,7 @@ import string
 import unicodedata
 from tqdm import tqdm
 import warnings
+from concurrent.futures import ProcessPoolExecutor
 
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
@@ -24,9 +25,10 @@ warnings.filterwarnings("ignore")
 nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
 nlp.enable_pipe("senter")
 
-def count_sentences(text: str) -> int:
+def count_sentences(text: str, nlp_model=None) -> int:
     """Count the number of sentences in a text using spaCy."""
-    doc = nlp(text)
+    model = nlp_model if nlp_model else nlp
+    doc = model(text)
     return len(list(doc.sents))
 
 def get_words(text: str) -> List[str]:
@@ -68,7 +70,7 @@ def find_overlap(text1: str, text2: str) -> Tuple[str, int]:
 
     return None, 0
 
-def merge_overlapping_segments(segments: List[Dict]) -> List[Dict]:
+def merge_overlapping_segments(segments: List[Dict], nlp_model) -> List[Dict]:
     """Merge segments with same title that have overlapping content at the ends."""
     # Group segments by title
     title_groups = defaultdict(list)
@@ -97,7 +99,7 @@ def merge_overlapping_segments(segments: List[Dict]) -> List[Dict]:
                     
                     if overlap_length > 0:
                         # Check sentence count constraint
-                        if count_sentences(merged_text) <= 20:
+                        if count_sentences(merged_text, nlp_model) <= 20:
                             # Merge them
                             merged_segment = {
                                 'title': title,
@@ -128,13 +130,13 @@ def add_title_prefix(segment: Dict) -> Dict:
         segment['text'] = f"{segment['title']}: {segment['text']}"
     return segment
 
-def group_short_segments(segments: List[Dict]) -> List[Dict]:
+def group_short_segments(segments: List[Dict], nlp_model) -> List[Dict]:
     """Group short segments together while keeping long segments separate."""
     long_segments = []
     short_segments = []
     
     for segment in segments:
-        sentence_count = count_sentences(segment['text'])
+        sentence_count = count_sentences(segment['text'], nlp_model)
         if sentence_count >= 5:
             long_segments.append(segment)
         else:
@@ -152,7 +154,7 @@ def group_short_segments(segments: List[Dict]) -> List[Dict]:
         # Add title prefix if needed
         segment = add_title_prefix(segment)
         
-        segment_sentences = count_sentences(segment['text'])
+        segment_sentences = count_sentences(segment['text'], nlp_model)
         
         if current_sentence_count + segment_sentences <= 15:
             current_group.append(segment)
@@ -248,6 +250,27 @@ def multi_answer_f1(prediction, ground_truths):
     if isinstance(ground_truths, str):
         ground_truths = [ground_truths]
     return max([f1_score(prediction, gt) for gt in ground_truths])
+
+
+def preprocess_single_question(question_data_with_k):
+        """Preprocess contexts for a single question. Used for parallel processing."""
+        question_data, k = question_data_with_k
+        
+        # Load spaCy model for this process (needed for multiprocessing)
+        import spacy
+        local_nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
+        local_nlp.enable_pipe("senter")
+        
+        # Extract top k contexts
+        top_k_contexts = question_data['ctxs'][:k]
+
+        # Step 1: Merge overlapping segments with same title
+        merged_segments = merge_overlapping_segments(top_k_contexts, local_nlp)
+
+        # Step 2: Group short segments and separate long segments
+        processed_segments = group_short_segments(merged_segments, local_nlp)
+        
+        return processed_segments
 
 class EndToEndPipeline:
     def __init__(self, compressor_model_path: str, reader_model_name: str, 
@@ -358,10 +381,10 @@ class EndToEndPipeline:
         top_k_contexts = question_data['ctxs'][:self.k]
 
         # Step 1: Merge overlapping segments with same title
-        merged_segments = merge_overlapping_segments(top_k_contexts)
+        merged_segments = merge_overlapping_segments(top_k_contexts, nlp)
 
         # Step 2: Group short segments and separate long segments
-        processed_segments = group_short_segments(merged_segments)
+        processed_segments = group_short_segments(merged_segments, nlp)
         
         return processed_segments
 
@@ -446,29 +469,28 @@ class EndToEndPipeline:
         
         return all_responses
 
-    def process_batch(self, batch_data: List[Dict]) -> Tuple[List[str], List[Any], Dict[str, float]]:
-        """Process a batch of questions end-to-end."""
-        # Extract questions and ground truths
-        questions = [item['question'] for item in batch_data]
-        ground_truths = []
+    def preprocess_all_questions(self, questions: List[Dict]) -> List[List[Dict]]:
+        """Preprocess all questions in parallel."""
+        print("Preprocessing all questions in parallel...")
         
-        for item in batch_data:
-            if 'answer' in item:
-                ground_truths.append(item['answer'])
-            elif 'answers' in item:
-                ground_truths.append(item['answers'])
-            else:
-                raise ValueError(f"Item missing both 'answer' and 'answers' fields")
+        # Prepare data for parallel processing
+        questions_with_k = [(q, self.k) for q in questions]
         
-        # Phase 1: Preprocess and compress contexts
-        batch_segments = []
-        for item in batch_data:
-            processed_segments = self.preprocess_contexts(item)
-            batch_segments.append(processed_segments)
+        # Use ProcessPoolExecutor for CPU-bound preprocessing
+        with ProcessPoolExecutor(max_workers=8) as executor:
+            preprocessed_segments = list(tqdm(
+                executor.map(preprocess_single_question, questions_with_k),
+                total=len(questions),
+                desc="Preprocessing contexts"
+            ))
         
+        return preprocessed_segments
+
+    def process_batch(self, batch_questions: List[str], batch_segments: List[List[Dict]], batch_ground_truths: List[Any]) -> Tuple[List[str], List[Any], Dict[str, float]]:
+        """Process a batch of questions end-to-end with preprocessed segments."""
         # Time compression
         compress_start = time.time()
-        compressed_segments_batch = self.compress_contexts(questions, batch_segments)
+        compressed_segments_batch = self.compress_contexts(batch_questions, batch_segments)
         compress_time = time.time() - compress_start
         
         # Phase 2: Generate final documents and create prompts
@@ -479,7 +501,7 @@ class EndToEndPipeline:
             final_document = "\n".join(segment['text'] for segment in compressed_segments)
             
             # Create prompt
-            prompt = self.format_prompt(questions[i], final_document)
+            prompt = self.format_prompt(batch_questions[i], final_document)
             prompts.append(prompt)
         
         # Time answer generation
@@ -488,14 +510,14 @@ class EndToEndPipeline:
         generate_time = time.time() - generate_start
         
         # Calculate timing info
-        batch_size = len(batch_data)
+        batch_size = len(batch_questions)
         timing_info = {
             'compress_time_per_question': compress_time / batch_size,
             'generate_time_per_question': generate_time / batch_size,
             'total_inference_time_per_question': (compress_time + generate_time) / batch_size
         }
         
-        return predictions, ground_truths, timing_info
+        return predictions, batch_ground_truths, timing_info
 
     def evaluate_batch(self, predictions: List[str], ground_truths: List[Any]) -> Dict[str, float]:
         """Evaluate a batch of predictions."""
@@ -545,6 +567,23 @@ def main():
             if line:
                 questions.append(json.loads(line))
 
+    print(f"Loaded {len(questions)} questions")
+    
+    # Preprocess all questions once at the beginning
+    all_preprocessed_segments = pipeline.preprocess_all_questions(questions)
+    
+    # Extract questions and ground truths
+    all_questions = [item['question'] for item in questions]
+    all_ground_truths = []
+    
+    for item in questions:
+        if 'answer' in item:
+            all_ground_truths.append(item['answer'])
+        elif 'answers' in item:
+            all_ground_truths.append(item['answers'])
+        else:
+            raise ValueError(f"Item missing both 'answer' and 'answers' fields")
+
     print(f"Processing {len(questions)} questions in batches of {args.batch_size}...")
 
     # Process in batches and accumulate results
@@ -559,10 +598,12 @@ def main():
 
     # Process batches with progress bar
     for i in tqdm(range(0, len(questions), args.batch_size), desc="Processing batches"):
-        batch_data = questions[i:i + args.batch_size]
+        batch_questions = all_questions[i:i + args.batch_size]
+        batch_segments = all_preprocessed_segments[i:i + args.batch_size]
+        batch_ground_truths = all_ground_truths[i:i + args.batch_size]
         
         # Process batch end-to-end
-        predictions, ground_truths, timing_info = pipeline.process_batch(batch_data)
+        predictions, ground_truths, timing_info = pipeline.process_batch(batch_questions, batch_segments, batch_ground_truths)
         
         # Evaluate batch
         batch_results = pipeline.evaluate_batch(predictions, ground_truths)
@@ -573,7 +614,7 @@ def main():
         total_count += batch_results['count']
         
         # Accumulate timing info
-        batch_size = len(batch_data)
+        batch_size = len(batch_questions)
         total_compress_time += timing_info['compress_time_per_question'] * batch_size
         total_generate_time += timing_info['generate_time_per_question'] * batch_size
         total_inference_time += timing_info['total_inference_time_per_question'] * batch_size

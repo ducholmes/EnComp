@@ -133,37 +133,27 @@ class QueryAwareCompressor:
 
         # --- Reconstruct scores and deltas for each paragraph ---
         scores_by_paragraph = {} # Key: (batch_item_idx, paragraph_idx), Value: {context_type: score}
-        paragraph_data_map = {} # Key: (batch_item_idx, paragraph_idx), Value: original_paragraph_data
+        paragraph_metadata = {} # Key: (batch_item_idx, paragraph_idx), Value: (sentences, original_paragraph_data)
         
         for i, score in enumerate(batched_scores):
-            batch_item_idx, paragraph_idx, context_type, _, original_paragraph_data = batch_map[i]
+            batch_item_idx, paragraph_idx, context_type, sentences, original_paragraph_data = batch_map[i]
             key = (batch_item_idx, paragraph_idx)
             if key not in scores_by_paragraph:
                 scores_by_paragraph[key] = {}
-                paragraph_data_map[key] = original_paragraph_data
+                paragraph_metadata[key] = (sentences, original_paragraph_data)
             scores_by_paragraph[key][context_type] = score
 
-        # --- Apply strategy and compress ---
+        # --- Apply strategy and compress in parallel ---
         print("Applying compression strategy...")
-        final_compressed_data = [[] for _ in batch_data]
-        processed_paragraphs = set()
-
-        for i in range(len(batched_scores)):
-            batch_item_idx, paragraph_idx, _, sentences, original_paragraph_data = batch_map[i]
-            key = (batch_item_idx, paragraph_idx)
-
-            if key in processed_paragraphs:
-                continue
-
+        
+        def process_paragraph(args):
+            key, paragraph_scores, sentences, original_paragraph_data = args
+            batch_item_idx, paragraph_idx = key
             n_sentences = len(sentences)
-            paragraph_scores = scores_by_paragraph.get(key)
 
             if not paragraph_scores or 0 not in paragraph_scores:
                 # Error case - preserve original structure with empty text
-                compressed_paragraph = {**original_paragraph_data, 'text': ""}
-                final_compressed_data[batch_item_idx].append(compressed_paragraph)
-                processed_paragraphs.add(key)
-                continue
+                return batch_item_idx, paragraph_idx, {**original_paragraph_data, 'text': ""}
 
             p0 = paragraph_scores[0]
             deltas = {}
@@ -184,10 +174,29 @@ class QueryAwareCompressor:
             # Create compressed paragraph with preserved metadata
             compressed_paragraph = {**original_paragraph_data, 'text': compressed_text}
             
+            return batch_item_idx, paragraph_idx, compressed_paragraph
+
+        # Prepare arguments for parallel processing
+        processing_args = []
+        for key, paragraph_scores in scores_by_paragraph.items():
+            sentences, original_paragraph_data = paragraph_metadata[key]
+            processing_args.append((key, paragraph_scores, sentences, original_paragraph_data))
+
+        # Process paragraphs in parallel
+        from concurrent.futures import ThreadPoolExecutor
+        import multiprocessing
+        
+        max_workers = min(8, multiprocessing.cpu_count())
+        
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            results = list(executor.map(process_paragraph, processing_args))
+        
+        # Organize results back into the correct structure
+        final_compressed_data = [[] for _ in batch_data]
+        for batch_item_idx, paragraph_idx, compressed_paragraph in results:
             # Ensure list is correct size before assignment
             while len(final_compressed_data[batch_item_idx]) <= paragraph_idx:
                 final_compressed_data[batch_item_idx].append({})
             final_compressed_data[batch_item_idx][paragraph_idx] = compressed_paragraph
-            processed_paragraphs.add(key)
 
         return final_compressed_data
