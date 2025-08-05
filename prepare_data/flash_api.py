@@ -2,10 +2,10 @@ import time
 from google import genai
 from google.genai import types
 
-MODEL = "gemini-2.5-flash-preview-05-20"
+MODEL = "gemini-2.5-flash-lite"
 CLIENT = genai.Client(
     vertexai=True,
-    project="savefiles-185217",
+    project="exalted-entry-468113-h3",
     location="global",
 )
 
