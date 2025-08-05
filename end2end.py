@@ -20,6 +20,7 @@ from model3 import TextProbNet
 from compress import QueryAwareCompressor
 
 warnings.filterwarnings("ignore")
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 # Load spaCy model for sentence segmentation
 nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
@@ -354,20 +355,29 @@ class EndToEndPipeline:
         else:
             device_map = {"": "cpu"}
         
+        # Determine attention implementation based on model type
+        if "gemma" in reader_model_name.lower():
+            # Use sdpa attention for Gemma models to avoid flash attention issues
+            attn_impl = "sdpa"
+            print("Detected Gemma model, using sdpa attention!")
+        else:
+            # Use flash attention for other models if available
+            attn_impl = "flash_attention_2" if torch.cuda.is_available() and not use_fullprec else "eager"
+        
         self.reader_model = AutoModelForCausalLM.from_pretrained(
             reader_model_name,
             torch_dtype=torch_dtype,
             device_map=device_map,
             trust_remote_code=True,
             low_cpu_mem_usage=True,
-            attn_implementation="flash_attention_2" if torch.cuda.is_available() and not use_fullprec else "eager"
+            attn_implementation=attn_impl
         )
         
         self.reader_model.gradient_checkpointing_enable()
         self.reader_model.eval()
         self.use_full_precision = use_fullprec
         
-        print("Reader model loaded successfully!")
+        print(f"Reader model loaded successfully with attention implementation: {attn_impl}")
         if torch.cuda.is_available():
             if self.use_multi_gpu:
                 for i in range(self.num_gpus):
