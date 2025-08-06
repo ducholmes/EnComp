@@ -6,14 +6,14 @@ DEFAULT_MODEL = "gemini-2.5-flash-lite"
 CLIENT = genai.Client(
     vertexai=True,
     project="exalted-entry-468113-h3",
-    location="global",
+    location="us-central1",
 )
 
 
 def ask_vertex(prompt, 
                model=DEFAULT_MODEL,
                max_retries=4, 
-               retry_delay=10, 
+               retry_delay=5, 
                mock=False,
                temperature=0.1,
                top_p=1.0,

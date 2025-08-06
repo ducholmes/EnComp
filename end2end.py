@@ -12,12 +12,13 @@ import string
 import unicodedata
 from tqdm import tqdm
 import warnings
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
 from model3 import TextProbNet
 from compress import QueryAwareCompressor
+from prepare_data.ask_vertex import ask_vertex
 
 warnings.filterwarnings("ignore")
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
@@ -274,32 +275,28 @@ def preprocess_single_question(question_data_with_k):
         return processed_segments
 
 class EndToEndPipeline:
-    def __init__(self, compressor_model_path: str, reader_model_name: str, 
-                 k: int = 10, t_doc: float = 0.22, min_delta: float = 0.01,
-                 reader_batch_size: int = 8, use_fullprec: bool = False):
-        """
-        Initialize the end-to-end pipeline with both compressor and reader models.
-        
-        Args:
-            compressor_model_path: Path to the compressor model directory
-            reader_model_name: HuggingFace model identifier for reader
-            k: Top k contexts to process
-            t_doc: t_doc for document compression
-            min_delta: Minimum delta for compression
-            reader_batch_size: Batch size for reader model
-            use_fullprec: Use float32 instead of bfloat16 for reader
-        """
+    def __init__(self, compressor_model_path: str, reader_model_name: str = None, 
+                 k: int = 10, t_doc: float = 0.12, min_delta: float = 0.01,
+                 reader_batch_size: int = 8, use_auto_dtype: bool = False,
+                 api_model: str = None):
         self.k = k
-        self.reader_batch_size = reader_batch_size
+        self.reader_batch_size = reader_batch_size  # Used as batch size for local model OR thread count for API
+        self.use_api = api_model is not None
+        self.api_model = api_model
         
-        # Determine device and multi-GPU setup
+        # Determine device and multi-GPU setup (only needed for local models)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
         self.use_multi_gpu = self.num_gpus > 1 and self.device.type == "cuda"
         
-        print(f"Using device: {self.device}")
-        if self.use_multi_gpu:
-            print(f"Multi-GPU setup detected: {self.num_gpus} GPUs available")
+        if not self.use_api:
+            print(f"Using device: {self.device}")
+            if self.use_multi_gpu:
+                print(f"Multi-GPU setup detected: {self.num_gpus} GPUs available")
+            print(f"Reader batch size: {self.reader_batch_size}")
+        else:
+            print(f"Using Vertex AI API with model: {self.api_model}")
+            print(f"API parallel threads: {self.reader_batch_size}")
         
         # Load compressor model and tokenizer
         print("Loading compressor model...")
@@ -314,7 +311,12 @@ class EndToEndPipeline:
             raise e
             
         try:
-            self.compressor_model = TextProbNet.from_pretrained(compressor_model_path, num_pooling_heads=8)
+            self.compressor_model = TextProbNet.from_pretrained(
+                compressor_model_path, 
+                num_pooling_heads=8,
+                torch_dtype=torch.bfloat16,
+                attn_implementation="flash_attention_2"
+            )
             self.compressor_model.to(self.device)
             self.compressor_model.eval()
             print(f"Compressor model loaded: {self.compressor_model.__class__.__name__}")
@@ -333,57 +335,63 @@ class EndToEndPipeline:
             spacy=nlp
         )
         
-        # Load reader model
-        print(f"Loading reader model: {reader_model_name}")
-        self.reader_tokenizer = AutoTokenizer.from_pretrained(
-            reader_model_name,
-            padding_side="left",
-            trust_remote_code=True
-        )
-        
-        if self.reader_tokenizer.pad_token is None:
-            self.reader_tokenizer.pad_token = self.reader_tokenizer.eos_token
-        
-        # Set torch dtype based on precision setting
-        torch_dtype = torch.float32 if use_fullprec else torch.bfloat16
-        
-        # Configure device_map for multi-GPU or single GPU
-        if self.use_multi_gpu:
-            device_map = "auto"  # Automatically distribute across GPUs
-        elif self.device.type == "cuda":
-            device_map = {"": 0}  # Use first GPU
-        else:
-            device_map = {"": "cpu"}
-        
-        # Determine attention implementation based on model type
-        if "gemma" in reader_model_name.lower():
-            # Use sdpa attention for Gemma models to avoid flash attention issues
-            attn_impl = "sdpa"
-            print("Detected Gemma model, using sdpa attention!")
-        else:
-            # Use flash attention for other models if available
-            attn_impl = "flash_attention_2" if torch.cuda.is_available() and not use_fullprec else "eager"
-        
-        self.reader_model = AutoModelForCausalLM.from_pretrained(
-            reader_model_name,
-            torch_dtype=torch_dtype,
-            device_map=device_map,
-            trust_remote_code=True,
-            low_cpu_mem_usage=True,
-            attn_implementation=attn_impl
-        )
-        
-        self.reader_model.gradient_checkpointing_enable()
-        self.reader_model.eval()
-        self.use_full_precision = use_fullprec
-        
-        print(f"Reader model loaded successfully with attention implementation: {attn_impl}")
-        if torch.cuda.is_available():
+        # Load reader model only if not using API
+        if not self.use_api:
+            print(f"Loading reader model: {reader_model_name}")
+            self.reader_tokenizer = AutoTokenizer.from_pretrained(
+                reader_model_name,
+                padding_side="left",
+                trust_remote_code=True
+            )
+            
+            if self.reader_tokenizer.pad_token is None:
+                self.reader_tokenizer.pad_token = self.reader_tokenizer.eos_token
+            
+            # Set torch dtype based on precision setting
+            torch_dtype = "auto" if use_auto_dtype else torch.bfloat16
+            
+            # Configure device_map for multi-GPU or single GPU
             if self.use_multi_gpu:
-                for i in range(self.num_gpus):
-                    print(f"GPU {i} Memory allocated: {torch.cuda.memory_allocated(i) / 1024**3:.2f} GB")
+                device_map = "auto"  # Automatically distribute across GPUs
+            elif self.device.type == "cuda":
+                device_map = {"": 0}  # Use first GPU
             else:
-                print(f"GPU Memory allocated: {torch.cuda.memory_allocated() / 1024**3:.2f} GB")
+                device_map = {"": "cpu"}
+            
+            # Determine attention implementation based on model type
+            if "gemma" in reader_model_name.lower():
+                # Use sdpa attention for Gemma models to avoid flash attention issues
+                attn_impl = "sdpa"
+                print("Detected Gemma model, using sdpa attention!")
+            else:
+                # Use flash attention for other models if available
+                attn_impl = "flash_attention_2" if torch.cuda.is_available() and not use_auto_dtype else "eager"
+            
+            self.reader_model = AutoModelForCausalLM.from_pretrained(
+                reader_model_name,
+                torch_dtype=torch_dtype,
+                device_map=device_map,
+                trust_remote_code=True,
+                low_cpu_mem_usage=True,
+                attn_implementation=attn_impl
+            )
+            
+            self.reader_model.gradient_checkpointing_enable()
+            self.reader_model.eval()
+            self.use_auto_dtype = use_auto_dtype
+            
+            print(f"Reader model loaded successfully with attention implementation: {attn_impl}")
+            if torch.cuda.is_available():
+                if self.use_multi_gpu:
+                    for i in range(self.num_gpus):
+                        print(f"GPU {i} Memory allocated: {torch.cuda.memory_allocated(i) / 1024**3:.2f} GB")
+                else:
+                    print(f"GPU Memory allocated: {torch.cuda.memory_allocated() / 1024**3:.2f} GB")
+        else:
+            # Set placeholders for API mode
+            self.reader_tokenizer = None
+            self.reader_model = None
+            self.use_auto_dtype = False
 
     def preprocess_contexts(self, question_data: Dict) -> List[Dict]:
         """Preprocess contexts for a single question."""
@@ -409,22 +417,57 @@ class EndToEndPipeline:
         return batch_compressed_results
 
     def format_prompt(self, question: str, context: str) -> str:
-        """Format prompt for Llama chat template."""
-        messages = [
-            {"role": "user", "content": f"Context information is: ```{context}```\n\nGiven provided context (might not be sufficient for below query), answer the query without any explanation.\nQuery: `{question}`\nAnswer:"}
-        ]
+        """Format prompt for both local model and API."""
+        if self.use_api:
+            # Simple format for API
+            return f"Context information is: ```{context}```\n\nGiven provided context (might not be sufficient for below query), answer the query without any explanation.\nQuery: `{question}`\nAnswer:"
+        else:
+            # Chat template format for local model
+            messages = [
+                {"role": "user", "content": f"Context information is: ```{context}```\n\nGiven provided context (might not be sufficient for below query), answer the query without any explanation.\nQuery: `{question}`\nAnswer:"}
+            ]
+            
+            return self.reader_tokenizer.apply_chat_template(
+                messages, 
+                tokenize=False, 
+                add_generation_prompt=True,
+            )
+
+    def generate_answers_api(self, prompts: List[str]) -> List[str]:
+        """Generate answers using Vertex AI API with parallel processing."""
+        def call_api_single(prompt):
+            try:
+                response = ask_vertex(
+                    prompt,
+                    model=self.api_model,
+                )
+                return response if response is not None else ""
+            except Exception as e:
+                print(f"Error in API call: {e}")
+                return ""
         
-        return self.reader_tokenizer.apply_chat_template(
-            messages, 
-            tokenize=False, 
-            add_generation_prompt=True,
-        )
+        # Use ThreadPoolExecutor for parallel API calls
+        with ThreadPoolExecutor(max_workers=self.reader_batch_size) as executor:
+            responses = list(tqdm(
+                executor.map(call_api_single, prompts),
+                total=len(prompts),
+                desc="Generating answers via API"
+            ))
+        
+        return responses
 
     def generate_answers(self, prompts: List[str]) -> List[str]:
-        """Generate answers using the reader model."""
+        """Generate answers using either local model or API."""
         if not prompts:
             return []
         
+        if self.use_api:
+            return self.generate_answers_api(prompts)
+        else:
+            return self.generate_answers_local(prompts)
+
+    def generate_answers_local(self, prompts: List[str]) -> List[str]:
+        """Generate answers using the local reader model."""
         all_responses = []
         
         # Process in smaller batches for reader
@@ -443,7 +486,7 @@ class EndToEndPipeline:
             inputs = inputs.to(self.device)
             
             with torch.no_grad():
-                if not self.use_full_precision and torch.cuda.is_available():
+                if not self.use_auto_dtype and torch.cuda.is_available():
                     with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
                         outputs = self.reader_model.generate(
                             **inputs,
@@ -548,15 +591,20 @@ def main():
     parser = argparse.ArgumentParser(description='End-to-End Query-Aware Compression and Reading Pipeline')
     parser.add_argument('--input', '-i', required=True, help='Input JSON file')
     parser.add_argument('--compressor_model_path', '-cm', required=True, help='Path to the compressor model directory')
-    parser.add_argument('--reader_model_name', '-rm', default="meta-llama/Meta-Llama-3.1-8B-Instruct", help='Reader model name')
+    parser.add_argument('--reader_model_name', '-rm', default="meta-llama/Meta-Llama-3.1-8B-Instruct")
     parser.add_argument('--batch_size', '-b', type=int, default=12, help='Number of queries to process per batch')
     parser.add_argument('--k', '-k', type=int, default=5, help='Top k contexts to process')
-    parser.add_argument('--reader_batch_size', '-rb', type=int, default=12, help='Batch size for reader model')
+    parser.add_argument('--reader_batch_size', '-rb', type=int, default=12, help='Batch size for reader')
     parser.add_argument('--t_doc', type=float, default=0.12, help='t_doc for document compression')
     parser.add_argument('--min_delta', type=float, default=0.01, help='Minimum delta for compression')
-    parser.add_argument('--full_precision', '-f', action='store_true', help='Use float32 instead of bfloat16 for reader')
+    parser.add_argument('--auto_dtype', '-ad', action='store_true', help='Use torch_dtype="auto" for reader model loading')
+    parser.add_argument('--api', '-api', type=str, default=None, help='Vertex AI model name. If set, uses API instead of local')
 
     args = parser.parse_args()
+
+    # Validate arguments
+    if args.api is None and args.reader_model_name is None:
+        parser.error("Either --reader_model_name or --api must be provided")
 
     # Initialize pipeline
     pipeline = EndToEndPipeline(
@@ -566,7 +614,8 @@ def main():
         t_doc=args.t_doc,
         min_delta=args.min_delta,
         reader_batch_size=args.reader_batch_size,
-        use_fullprec=args.full_precision
+        use_auto_dtype=args.auto_dtype,
+        api_model=args.api
     )
 
     # Load input data
