@@ -2,18 +2,21 @@ import time
 from google import genai
 from google.genai import types
 from openai import OpenAI
+from pylatexenc.latex2text import LatexNodes2Text
 
 DEFAULT_MODEL = "gemini-2.5-flash-lite"
 CLIENT = genai.Client(
     vertexai=True,
     project="exalted-entry-468113-h3",
-    location="us-central1",
+    location="us-central1", ## for llama 3 series
+    # location="us-east5", ## for llama 4 series
 )
 
 OPENROUTER_CLIENT = OpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key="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"
 )
+CONVERTER = LatexNodes2Text()
 
 
 def ask_vertex(prompt, 
@@ -69,7 +72,7 @@ def ask_vertex(prompt,
                     if chunk.text:
                         full_response += chunk.text
                 
-                return full_response.strip()
+                return CONVERTER.latex_to_text(full_response.strip())
             
             else:
                 # Use OpenRouter for other models
@@ -85,8 +88,7 @@ def ask_vertex(prompt,
                     top_p=top_p,
                     max_tokens=max_output_tokens,
                 )
-                
-                return completion.choices[0].message.content.strip()
+                return CONVERTER.latex_to_text(completion.choices[0].message.content.strip())
 
         except Exception as e:
             retries += 1
