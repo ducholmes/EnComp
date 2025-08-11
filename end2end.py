@@ -4,7 +4,6 @@ import os
 import time
 import spacy
 import torch
-import torch.nn as nn
 from typing import List, Dict, Any, Tuple
 from collections import defaultdict, Counter
 import regex
@@ -22,6 +21,8 @@ from prepare_data.ask_vertex import ask_vertex
 
 warnings.filterwarnings("ignore")
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+MAX_OUT_LENGTH = 360
+MAX_IN_LENGTH = 9216
 
 # Load spaCy model for sentence segmentation
 nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
@@ -420,11 +421,11 @@ class EndToEndPipeline:
         """Format prompt for both local model and API."""
         if self.use_api:
             # Simple format for API
-            return f"Context information is: ```{context}```\n\nGiven provided context (might not be sufficient for below query), answer the query without any explanation.\nQuery: `{question}`\nAnswer:"
+            return f"Context information is: ```{context}```\n\nGiven provided context (might not be sufficient for below query), answer the query without any explanation.\nQuery: `{question}`\nAnswer (in plain text):"
         else:
             # Chat template format for local model
             messages = [
-                {"role": "user", "content": f"Context information is: ```{context}```\n\nGiven provided context (might not be sufficient for below query), answer the query without any explanation.\nQuery: `{question}`\nAnswer:"}
+                {"role": "user", "content": f"Context information is: ```{context}```\n\nGiven provided context (might not be sufficient for below query), answer the query without any explanation.\nQuery: `{question}`\nAnswer (in plain text):"}
             ]
             
             return self.reader_tokenizer.apply_chat_template(
@@ -440,6 +441,7 @@ class EndToEndPipeline:
                 response = ask_vertex(
                     prompt,
                     model=self.api_model,
+                    max_output_tokens=MAX_OUT_LENGTH,
                 )
                 return response if response is not None else ""
             except Exception as e:
@@ -479,7 +481,7 @@ class EndToEndPipeline:
                 return_tensors="pt",
                 padding=True,
                 truncation=True,
-                max_length=8192,
+                max_length=MAX_IN_LENGTH,
                 add_special_tokens=False
             )
             
@@ -490,7 +492,7 @@ class EndToEndPipeline:
                     with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
                         outputs = self.reader_model.generate(
                             **inputs,
-                            max_new_tokens=60,
+                            max_new_tokens=MAX_OUT_LENGTH,
                             temperature=0.1,
                             top_p=1.0,
                             do_sample=True,
@@ -500,7 +502,7 @@ class EndToEndPipeline:
                 else:
                     outputs = self.reader_model.generate(
                         **inputs,
-                        max_new_tokens=60,
+                        max_new_tokens=MAX_OUT_LENGTH,
                         temperature=0.1,
                         top_p=1.0,
                         do_sample=True,

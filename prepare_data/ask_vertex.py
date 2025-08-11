@@ -1,10 +1,9 @@
 import time
+import requests
 from google import genai
 from google.genai import types
-from openai import OpenAI
-from pylatexenc.latex2text import LatexNodes2Text
 
-DEFAULT_MODEL = "gemini-2.5-flash-lite"
+DEFAULT_MODEL = "gemini-2.5-flash"
 CLIENT = genai.Client(
     vertexai=True,
     project="exalted-entry-468113-h3",
@@ -12,11 +11,7 @@ CLIENT = genai.Client(
     # location="us-east5", ## for llama 4 series
 )
 
-OPENROUTER_CLIENT = OpenAI(
-    base_url="https://openrouter.ai/api/v1",
-    api_key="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"
-)
-CONVERTER = LatexNodes2Text()
+OPENROUTER_API_KEY = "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"
 
 
 def ask_vertex(prompt, 
@@ -26,7 +21,7 @@ def ask_vertex(prompt,
                mock=False,
                temperature=0.1,
                top_p=1.0,
-               max_output_tokens=60):
+               max_output_tokens=360):
     """ 
     Returns:
         Generated text response or None if failed
@@ -71,24 +66,40 @@ def ask_vertex(prompt,
                 for chunk in response_stream:
                     if chunk.text:
                         full_response += chunk.text
-                
-                return CONVERTER.latex_to_text(full_response.strip())
-            
+                return full_response.strip()
             else:
                 # Use OpenRouter for other models
-                completion = OPENROUTER_CLIENT.chat.completions.create(
-                    model=model,
-                    messages=[
+                headers = {
+                    'Authorization': f'Bearer {OPENROUTER_API_KEY}',
+                    'Content-Type': 'application/json',
+                }
+                
+                payload = {
+                    'model': model,
+                    'messages': [
                         {
-                            "role": "user",
-                            "content": prompt
+                            'role': 'user',
+                            'content': prompt
                         }
                     ],
-                    temperature=temperature,
-                    top_p=top_p,
-                    max_tokens=max_output_tokens,
+                    'temperature': temperature,
+                    'top_p': top_p,
+                    'max_tokens': max_output_tokens,
+                    'provider': {
+                        'quantizations': ['bf16', 'fp16', 'fp8', 'fp4']
+                    }
+                }
+                
+                response = requests.post(
+                    'https://openrouter.ai/api/v1/chat/completions',
+                    headers=headers,
+                    json=payload
                 )
-                return CONVERTER.latex_to_text(completion.choices[0].message.content.strip())
+                
+                response.raise_for_status()
+                response_data = response.json()
+                
+                return response_data['choices'][0]['message']['content'].strip()
 
         except Exception as e:
             retries += 1
@@ -110,6 +121,6 @@ if __name__ == "__main__":
     # Example with OpenRouter (non-Gemini/Llama model)
     response2 = ask_vertex(
         "What is the capital of France?",
-        model="qwen/qwen3-30b-a3b-instruct-2507",
+        model="openai/gpt-oss-120b",
     )
     print("OpenRouter Response:", response2)
