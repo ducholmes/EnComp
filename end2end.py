@@ -5,19 +5,15 @@ import time
 import spacy
 import torch
 from typing import List, Dict, Any, Tuple
-from collections import defaultdict, Counter
-import regex
-import string
-import unicodedata
 from tqdm import tqdm
 import warnings
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
 from model3 import TextProbNet
 from compress import QueryAwareCompressor
-from prepare_data.ask_vertex import ask_vertex
+from utils import print_evaluation_results, format_prompt, generate_answers_api, evaluate_batch, preprocess_contexts
 
 warnings.filterwarnings("ignore")
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
@@ -28,233 +24,6 @@ MAX_IN_LENGTH = 9216
 nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
 nlp.enable_pipe("senter")
 
-def count_sentences(text: str, nlp_model=None) -> int:
-    """Count the number of sentences in a text using spaCy."""
-    model = nlp_model if nlp_model else nlp
-    doc = model(text)
-    return len(list(doc.sents))
-
-def get_words(text: str) -> List[str]:
-    """Extract words from text using spaCy tokenization."""
-    doc = nlp(text)
-    return [token.text.lower() for token in doc if token.is_alpha]
-
-def find_overlap(text1: str, text2: str) -> Tuple[str, int]:
-    """
-    Finds if the end of text1 overlaps with the beginning of text2, or vice-versa.
-    Returns the merged text and the length of the overlap in characters.
-    """
-    if not text1 or not text2:
-        return None, 0
-
-    MIN_OVERLAP_CHARS = 11  # Minimum character overlap to avoid trivial matches
-
-    # 1. Check if end of text1 overlaps with start of text2
-    max_overlap_len = min(len(text1), len(text2))
-    
-    for overlap_len in range(max_overlap_len, MIN_OVERLAP_CHARS - 1, -1):
-        text1_suffix = text1[-overlap_len:]
-        text2_prefix = text2[:overlap_len]
-        
-        if text1_suffix == text2_prefix:
-            # Found overlap: text1 + remaining part of text2
-            merged_text = text1 + text2[overlap_len:]
-            return merged_text, overlap_len
-
-    # 2. Check if end of text2 overlaps with start of text1
-    for overlap_len in range(max_overlap_len, MIN_OVERLAP_CHARS - 1, -1):
-        text2_suffix = text2[-overlap_len:]
-        text1_prefix = text1[:overlap_len]
-        
-        if text2_suffix == text1_prefix:
-            # Found overlap: text2 + remaining part of text1
-            merged_text = text2 + text1[overlap_len:]
-            return merged_text, overlap_len
-
-    return None, 0
-
-def merge_overlapping_segments(segments: List[Dict], nlp_model) -> List[Dict]:
-    """Merge segments with same title that have overlapping content at the ends."""
-    # Group segments by title
-    title_groups = defaultdict(list)
-    for segment in segments:
-        title_groups[segment['title']].append(segment)
-    
-    merged_segments = []
-    
-    for title, group in title_groups.items():
-        if len(group) == 1:
-            merged_segments.append(group[0])
-            continue
-        
-        # For each title group, try to merge overlapping segments
-        unmerged = list(group)
-        
-        while len(unmerged) > 1:
-            merged_any = False
-            
-            for i in range(len(unmerged)):
-                for j in range(i + 1, len(unmerged)):
-                    seg1, seg2 = unmerged[i], unmerged[j]
-                    
-                    # Check for character-level overlap
-                    merged_text, overlap_length = find_overlap(seg1['text'], seg2['text'])
-                    
-                    if overlap_length > 0:
-                        # Check sentence count constraint
-                        if count_sentences(merged_text, nlp_model) <= 20:
-                            # Merge them
-                            merged_segment = {
-                                'title': title,
-                                'text': merged_text,
-                                'score': max(float(seg1['score']), float(seg2['score'])),
-                                'hasanswer': seg1['hasanswer'] or seg2['hasanswer']
-                            }
-                            
-                            # Remove the two segments and add the merged one
-                            unmerged = [s for k, s in enumerate(unmerged) if k != i and k != j]
-                            unmerged.append(merged_segment)
-                            merged_any = True
-                            break
-                
-                if merged_any:
-                    break
-            
-            if not merged_any:
-                break
-        
-        merged_segments.extend(unmerged)
-    
-    return merged_segments
-
-def add_title_prefix(segment: Dict) -> Dict:
-    """Add title prefix to segment if title is not in the text."""
-    if segment['title'].lower() not in segment['text'].lower():
-        segment['text'] = f"{segment['title']}: {segment['text']}"
-    return segment
-
-def group_short_segments(segments: List[Dict], nlp_model) -> List[Dict]:
-    """Group short segments together while keeping long segments separate."""
-    long_segments = []
-    short_segments = []
-    
-    for segment in segments:
-        sentence_count = count_sentences(segment['text'], nlp_model)
-        if sentence_count >= 5:
-            long_segments.append(segment)
-        else:
-            short_segments.append(segment)
-    
-    # Sort short segments by score (high to low)
-    short_segments.sort(key=lambda x: float(x['score']), reverse=True)
-    
-    # Group short segments
-    grouped_segments = []
-    current_group = []
-    current_sentence_count = 0
-    
-    for segment in short_segments:
-        # Add title prefix if needed
-        segment = add_title_prefix(segment)
-        
-        segment_sentences = count_sentences(segment['text'], nlp_model)
-        
-        if current_sentence_count + segment_sentences <= 15:
-            current_group.append(segment)
-            current_sentence_count += segment_sentences
-        else:
-            # Finalize current group if it has segments
-            if current_group:
-                grouped_segments.append(create_grouped_segment(current_group))
-            
-            # Start new group
-            current_group = [segment]
-            current_sentence_count = segment_sentences
-    
-    # Add the last group if it has segments
-    if current_group:
-        grouped_segments.append(create_grouped_segment(current_group))
-    
-    return long_segments + grouped_segments
-
-def create_grouped_segment(segments: List[Dict]) -> Dict:
-    """Create a single segment from a group of segments."""
-    if not segments:
-        return None
-
-    # Combine texts with appropriate separators
-    combined_text = ""
-    for i, segment in enumerate(segments):
-        if i > 0:
-            # Add separator
-            if combined_text.rstrip().endswith(('.', '?', '!', ';', ':', ',')):
-                combined_text += "\n"
-            else:
-                combined_text += ".\n"
-        combined_text += segment['text']
-
-    # Use the highest score among grouped segments
-    max_score = max(float(seg['score']) for seg in segments)
-
-    return {
-        'title': segments[0]['title'],  # Use first title or could combine
-        'text': combined_text,
-        'score': str(max_score),
-        'hasanswer': any(seg['hasanswer'] for seg in segments)
-    }
-
-def normalize_answer(s):
-    """Normalize answer using DPR-style normalization (improved from SQuAD)."""
-    def remove_articles(text):
-        return regex.sub(r'\b(a|an|the)\b', ' ', text)
-
-    def white_space_fix(text):
-        return ' '.join(text.split())
-
-    def remove_punc(text):
-        exclude = set(string.punctuation)
-        return ''.join(ch for ch in text if ch not in exclude)
-
-    def lower(text):
-        return text.lower()
-
-    def normalize_unicode(text):
-        return unicodedata.normalize('NFD', text)
-
-    return white_space_fix(remove_articles(remove_punc(lower(normalize_unicode(s)))))
-
-def f1_score(prediction, ground_truth):
-    """Calculate F1 score between prediction and a single ground truth."""
-    prediction_tokens = normalize_answer(prediction).split()
-    ground_truth_tokens = normalize_answer(ground_truth).split()
-    common = Counter(prediction_tokens) & Counter(ground_truth_tokens)
-    num_same = sum(common.values())
-    if num_same == 0:
-        return 0
-    precision = 1.0 * num_same / len(prediction_tokens) if len(prediction_tokens) > 0 else 0
-    recall = 1.0 * num_same / len(ground_truth_tokens) if len(ground_truth_tokens) > 0 else 0
-    if precision + recall == 0:
-        return 0
-    f1 = (2 * precision * recall) / (precision + recall)
-    return f1
-
-def exact_match_score(prediction, ground_truth):
-    """Calculate exact match score between prediction and a single ground truth."""
-    return (normalize_answer(prediction) == normalize_answer(ground_truth))
-
-def multi_answer_em(prediction, ground_truths):
-    """Calculate EM score for multiple ground truths - returns max EM."""
-    if isinstance(ground_truths, str):
-        ground_truths = [ground_truths]
-    return max([exact_match_score(prediction, gt) for gt in ground_truths])
-
-def multi_answer_f1(prediction, ground_truths):
-    """Calculate F1 score for multiple ground truths - returns max F1."""
-    if isinstance(ground_truths, str):
-        ground_truths = [ground_truths]
-    return max([f1_score(prediction, gt) for gt in ground_truths])
-
-
 def preprocess_single_question(question_data_with_k):
         """Preprocess contexts for a single question. Used for parallel processing."""
         question_data, k = question_data_with_k
@@ -264,16 +33,7 @@ def preprocess_single_question(question_data_with_k):
         local_nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
         local_nlp.enable_pipe("senter")
         
-        # Extract top k contexts
-        top_k_contexts = question_data['ctxs'][:k]
-
-        # Step 1: Merge overlapping segments with same title
-        merged_segments = merge_overlapping_segments(top_k_contexts, local_nlp)
-
-        # Step 2: Group short segments and separate long segments
-        processed_segments = group_short_segments(merged_segments, local_nlp)
-        
-        return processed_segments
+        return preprocess_contexts(question_data, k, local_nlp)
 
 class EndToEndPipeline:
     def __init__(self, compressor_model_path: str, reader_model_name: str = None, 
@@ -359,14 +119,7 @@ class EndToEndPipeline:
             else:
                 device_map = {"": "cpu"}
             
-            # Determine attention implementation based on model type
-            if "gemma" in reader_model_name.lower():
-                # Use sdpa attention for Gemma models to avoid flash attention issues
-                attn_impl = "sdpa"
-                print("Detected Gemma model, using sdpa attention!")
-            else:
-                # Use flash attention for other models if available
-                attn_impl = "flash_attention_2" if torch.cuda.is_available() and not use_auto_dtype else "eager"
+            attn_impl = "sdpa" if "gemma" in reader_model_name.lower() else "flash_attention_2"
             
             self.reader_model = AutoModelForCausalLM.from_pretrained(
                 reader_model_name,
@@ -396,16 +149,7 @@ class EndToEndPipeline:
 
     def preprocess_contexts(self, question_data: Dict) -> List[Dict]:
         """Preprocess contexts for a single question."""
-        # Extract top k contexts
-        top_k_contexts = question_data['ctxs'][:self.k]
-
-        # Step 1: Merge overlapping segments with same title
-        merged_segments = merge_overlapping_segments(top_k_contexts, nlp)
-
-        # Step 2: Group short segments and separate long segments
-        processed_segments = group_short_segments(merged_segments, nlp)
-        
-        return processed_segments
+        return preprocess_contexts(question_data, self.k, nlp)
 
     def compress_contexts(self, batch_questions: List[str], batch_segments: List[List[Dict]]) -> List[List[Dict]]:
         """Compress contexts for a batch of questions."""
@@ -419,44 +163,11 @@ class EndToEndPipeline:
 
     def format_prompt(self, question: str, context: str) -> str:
         """Format prompt for both local model and API."""
-        if self.use_api:
-            # Simple format for API
-            return f"Context information is: ```{context}```\n\nGiven provided context (might not be sufficient for below query), answer the query without any explanation.\nQuery: `{question}`\nAnswer (in plain text):"
-        else:
-            # Chat template format for local model
-            messages = [
-                {"role": "user", "content": f"Context information is: ```{context}```\n\nGiven provided context (might not be sufficient for below query), answer the query without any explanation.\nQuery: `{question}`\nAnswer (in plain text):"}
-            ]
-            
-            return self.reader_tokenizer.apply_chat_template(
-                messages, 
-                tokenize=False, 
-                add_generation_prompt=True,
-            )
+        return format_prompt(question, context, self.reader_tokenizer, self.use_api)
 
     def generate_answers_api(self, prompts: List[str]) -> List[str]:
         """Generate answers using Vertex AI API with parallel processing."""
-        def call_api_single(prompt):
-            try:
-                response = ask_vertex(
-                    prompt,
-                    model=self.api_model,
-                    max_output_tokens=MAX_OUT_LENGTH,
-                )
-                return response if response is not None else ""
-            except Exception as e:
-                print(f"Error in API call: {e}")
-                return ""
-        
-        # Use ThreadPoolExecutor for parallel API calls
-        with ThreadPoolExecutor(max_workers=self.reader_batch_size) as executor:
-            responses = list(tqdm(
-                executor.map(call_api_single, prompts),
-                total=len(prompts),
-                desc="Generating answers via API"
-            ))
-        
-        return responses
+        return generate_answers_api(prompts, self.api_model, self.reader_batch_size, MAX_OUT_LENGTH)
 
     def generate_answers(self, prompts: List[str]) -> List[str]:
         """Generate answers using either local model or API."""
@@ -493,7 +204,7 @@ class EndToEndPipeline:
                         outputs = self.reader_model.generate(
                             **inputs,
                             max_new_tokens=MAX_OUT_LENGTH,
-                            temperature=0.1,
+                            temperature=0.001,
                             top_p=1.0,
                             do_sample=True,
                             pad_token_id=self.reader_tokenizer.pad_token_id,
@@ -503,7 +214,7 @@ class EndToEndPipeline:
                     outputs = self.reader_model.generate(
                         **inputs,
                         max_new_tokens=MAX_OUT_LENGTH,
-                        temperature=0.1,
+                        temperature=0.001,
                         top_p=1.0,
                         do_sample=True,
                         pad_token_id=self.reader_tokenizer.pad_token_id,
@@ -576,18 +287,7 @@ class EndToEndPipeline:
 
     def evaluate_batch(self, predictions: List[str], ground_truths: List[Any]) -> Dict[str, float]:
         """Evaluate a batch of predictions."""
-        total_em = 0
-        total_f1 = 0
-        
-        for pred, gt in zip(predictions, ground_truths):
-            total_em += multi_answer_em(pred, gt)
-            total_f1 += multi_answer_f1(pred, gt)
-        
-        return {
-            'exact_match': total_em,
-            'f1': total_f1,
-            'count': len(predictions)
-        }
+        return evaluate_batch(predictions, ground_truths)
 
 def main():
     parser = argparse.ArgumentParser(description='End-to-End Query-Aware Compression and Reading Pipeline')
@@ -689,12 +389,13 @@ def main():
     avg_generate_time = total_generate_time / total_count if total_count > 0 else 0
     avg_inference_time = total_inference_time / total_count if total_count > 0 else 0
 
-    print("\n" + "="*80)
-    print("FINAL EVALUATION RESULTS")
-    print("="*80)
-    print(f"Total Questions Processed: {total_count}")
-    print(f"Exact Match: {final_em:.2f}%")
-    print(f"F1 Score: {final_f1:.2f}%")
+    final_results = {
+        'count': total_count,
+        'exact_match_percentage': 100.0 * total_em / total_count if total_count > 0 else 0,
+        'f1_percentage': 100.0 * total_f1 / total_count if total_count > 0 else 0
+    }
+    
+    print_evaluation_results(final_results, "FINAL EVALUATION RESULTS")
     print()
     print("AVERAGE PROCESSING TIME PER QUESTION:")
     print(f"Compression Time: {avg_compress_time:.4f} seconds")

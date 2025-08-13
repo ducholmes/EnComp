@@ -19,7 +19,7 @@ def ask_vertex(prompt,
                max_retries=4, 
                retry_delay=5, 
                mock=False,
-               temperature=0.1,
+               temperature=0.001,
                top_p=1.0,
                max_output_tokens=360):
     """ 
