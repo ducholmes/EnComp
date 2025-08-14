@@ -5,10 +5,9 @@ from transformers import AutoTokenizer
 from typing import List, Tuple
 from spacy.language import Language
 from tqdm import tqdm
-import sys
 from infer_m3_a import DocFirstInferenceStrategy, AdaptiveThresholdStrategy
 
-MAX_LENGTH = 2000
+MAX_LENGTH = 2048
 
 # =====================================================================================
 # Query-Aware Compressor Class
@@ -84,7 +83,7 @@ class QueryAwareCompressor:
         # context_type: 0 for full context (s0), or `sent_idx + 1` for context with a sentence removed.
         batch_map = []
         
-        print("Preparing batches for inference...")
+        # print("Preparing batches for inference...")
         for batch_item_idx, (question, paragraphs) in enumerate(batch_data):
             for paragraph_idx, paragraph_data in enumerate(paragraphs):
                 # Decompose paragraph into sentences
@@ -111,7 +110,7 @@ class QueryAwareCompressor:
             return [[{**paragraph_data, 'text': ""} for paragraph_data in paragraphs] for _, paragraphs in batch_data]
 
         # --- Perform Model Inference ---
-        print(f"Tokenizing and running inference on {len(all_texts_to_tokenize)} sequences...")
+        # print(f"Tokenizing and running inference on {len(all_texts_to_tokenize)} sequences...")
         tokenized_inputs = self.tokenizer(
             all_texts_to_tokenize,
             padding="longest", truncation=True, max_length=MAX_LENGTH, return_tensors="pt"
@@ -120,7 +119,7 @@ class QueryAwareCompressor:
         all_scores = []
         use_bfloat16 = self.device.type == 'cuda'
         with torch.inference_mode():
-            for i in tqdm(range(0, tokenized_inputs.input_ids.size(0), infer_bs), desc="Inference", file=sys.stdout):
+            for i in tqdm(range(0, tokenized_inputs.input_ids.size(0), infer_bs), desc="Inference", leave=False):
                 ids = tokenized_inputs["input_ids"][i : i + infer_bs].to(self.device)
                 mask = tokenized_inputs["attention_mask"][i : i + infer_bs].to(self.device)
                 
@@ -143,9 +142,7 @@ class QueryAwareCompressor:
                 paragraph_metadata[key] = (sentences, original_paragraph_data)
             scores_by_paragraph[key][context_type] = score
 
-        # --- Apply strategy and compress in parallel ---
-        print("Applying compression strategy...")
-        
+        # --- Apply compression strategy and compress in parallel ---
         def process_paragraph(args):
             key, paragraph_scores, sentences, original_paragraph_data = args
             batch_item_idx, paragraph_idx = key

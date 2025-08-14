@@ -160,7 +160,8 @@ def generate_answers_api(prompts: List[str], api_model: str, max_workers: int = 
         responses = list(tqdm(
             executor.map(call_api_single, prompts),
             total=len(prompts),
-            desc="Generating answers via API"
+            desc="Generating answers via API",
+            leave=False,
         ))
     
     return responses
