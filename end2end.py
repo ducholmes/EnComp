@@ -45,7 +45,6 @@ class EndToEndPipeline:
         self.use_api = api_model is not None
         self.api_model = api_model
         
-        # Determine device and multi-GPU setup (only needed for local models)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
         self.use_multi_gpu = self.num_gpus > 1 and self.device.type == "cuda"
@@ -61,29 +60,20 @@ class EndToEndPipeline:
         
         # Load compressor model and tokenizer
         print("Loading compressor model...")
-        try:
-            config_path = os.path.join(compressor_model_path, "custom_config.json")
-            with open(config_path, "r") as f:
-                model_config = json.load(f)
-            base_model_name = model_config["model_name"]
-            self.compressor_tokenizer = AutoTokenizer.from_pretrained(base_model_name)
-        except Exception as e:
-            print(f"Error loading compressor tokenizer: {e}")
-            raise e
-            
-        try:
-            self.compressor_model = TextProbNet.from_pretrained(
-                compressor_model_path, 
-                num_pooling_heads=8,
-                torch_dtype=torch.bfloat16,
-                attn_implementation="flash_attention_2"
-            )
-            self.compressor_model.to(self.device)
-            self.compressor_model.eval()
-            print(f"Compressor model loaded: {self.compressor_model.__class__.__name__}")
-        except Exception as e:
-            print(f"Error loading compressor model: {e}")
-            raise e
+        config_path = os.path.join(compressor_model_path, "custom_config.json")
+        with open(config_path, "r") as f:
+            model_config = json.load(f)
+        
+        self.compressor_tokenizer = AutoTokenizer.from_pretrained(model_config["model_name"])
+        self.compressor_model = TextProbNet.from_pretrained(
+            compressor_model_path, 
+            num_pooling_heads=8,
+            torch_dtype=torch.bfloat16,
+            attn_implementation="flash_attention_2"
+        )
+        self.compressor_model.to(self.device)
+        self.compressor_model.eval()
+        print(f"Compressor model loaded: {self.compressor_model.__class__.__name__}")
         
         # Initialize compressor
         self.compressor = QueryAwareCompressor(
@@ -108,16 +98,9 @@ class EndToEndPipeline:
             if self.reader_tokenizer.pad_token is None:
                 self.reader_tokenizer.pad_token = self.reader_tokenizer.eos_token
             
-            # Set torch dtype based on precision setting
             torch_dtype = "auto" if use_auto_dtype else torch.bfloat16
             
-            # Configure device_map for multi-GPU or single GPU
-            if self.use_multi_gpu:
-                device_map = "auto"  # Automatically distribute across GPUs
-            elif self.device.type == "cuda":
-                device_map = {"": 0}  # Use first GPU
-            else:
-                device_map = {"": "cpu"}
+            device_map = "auto" if self.use_multi_gpu else {"": 0}
             
             attn_impl = "sdpa" if "gemma" in reader_model_name.lower() else "flash_attention_2"
             
@@ -198,28 +181,21 @@ class EndToEndPipeline:
             
             inputs = inputs.to(self.device)
             
+            generate_kwargs = {
+                "max_new_tokens": MAX_OUT_LENGTH,
+                "temperature": 0.001,
+                "top_p": 1.0,
+                "do_sample": True,
+                "pad_token_id": self.reader_tokenizer.pad_token_id,
+                "eos_token_id": self.reader_tokenizer.eos_token_id
+            }
+            
             with torch.no_grad():
                 if not self.use_auto_dtype and torch.cuda.is_available():
                     with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
-                        outputs = self.reader_model.generate(
-                            **inputs,
-                            max_new_tokens=MAX_OUT_LENGTH,
-                            temperature=0.001,
-                            top_p=1.0,
-                            do_sample=True,
-                            pad_token_id=self.reader_tokenizer.pad_token_id,
-                            eos_token_id=self.reader_tokenizer.eos_token_id
-                        )
+                        outputs = self.reader_model.generate(**inputs, **generate_kwargs)
                 else:
-                    outputs = self.reader_model.generate(
-                        **inputs,
-                        max_new_tokens=MAX_OUT_LENGTH,
-                        temperature=0.001,
-                        top_p=1.0,
-                        do_sample=True,
-                        pad_token_id=self.reader_tokenizer.pad_token_id,
-                        eos_token_id=self.reader_tokenizer.eos_token_id
-                    )
+                    outputs = self.reader_model.generate(**inputs, **generate_kwargs)
             
             input_lengths = [len(inputs.input_ids[j]) for j in range(len(inputs.input_ids))]
             generated_tokens = [outputs[j][input_lengths[j]:] for j in range(len(outputs))]
