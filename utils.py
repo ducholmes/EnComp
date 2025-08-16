@@ -305,10 +305,9 @@ def preprocess_contexts(question_data: Dict, k: int, nlp_model=None) -> List[Dic
         
         for segment in short_segments:
             segment = add_title_prefix(segment)
-            
             segment_sentences = count_sentences(segment['text'], nlp_model)
             
-            if current_sentence_count + segment_sentences <= 15:
+            if current_sentence_count + segment_sentences <= 12:
                 current_group.append(segment)
                 current_sentence_count += segment_sentences
             else:
