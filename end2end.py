@@ -13,7 +13,7 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 
 from model3 import TextProbNet
 from compress import QueryAwareCompressor
-from utils import print_evaluation_results, format_prompt, generate_answers_api, evaluate_batch, preprocess_contexts
+from utils import print_evaluation_results, format_prompt, generate_answers_api, evaluate_batch, preprocess_contexts, count_tokens
 
 warnings.filterwarnings("ignore")
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
@@ -235,6 +235,22 @@ class EndToEndPipeline:
         compressed_segments_batch = self.compress_contexts(batch_questions, batch_segments)
         compress_time = time.time() - compress_start
         
+        # Calculate compression statistics
+        total_original_tokens = 0
+        total_compressed_tokens = 0
+        
+        for i, (original_segments, compressed_segments) in enumerate(zip(batch_segments, compressed_segments_batch)):
+            # Count tokens in original segments
+            original_text = "\n".join(segment['text'] for segment in original_segments)
+            original_tokens = count_tokens(original_text)
+            
+            # Count tokens in compressed segments
+            compressed_text = "\n".join(segment['text'] for segment in compressed_segments)
+            compressed_tokens = count_tokens(compressed_text)
+            
+            total_original_tokens += original_tokens
+            total_compressed_tokens += compressed_tokens
+        
         # Phase 2: Generate final documents and create prompts
         prompts = []
         for i, compressed_segments in enumerate(compressed_segments_batch):
@@ -256,7 +272,9 @@ class EndToEndPipeline:
         timing_info = {
             'compress_time_per_question': compress_time / batch_size,
             'generate_time_per_question': generate_time / batch_size,
-            'total_inference_time_per_question': (compress_time + generate_time) / batch_size
+            'total_inference_time_per_question': (compress_time + generate_time) / batch_size,
+            'original_tokens': total_original_tokens,
+            'compressed_tokens': total_compressed_tokens
         }
         
         return predictions, batch_ground_truths, timing_info
@@ -332,6 +350,10 @@ def main():
     total_compress_time = 0
     total_generate_time = 0
     total_inference_time = 0
+    
+    # Compression statistics accumulators
+    total_original_tokens_all = 0
+    total_compressed_tokens_all = 0
 
     # Process batches with progress bar
     for i in tqdm(range(0, len(questions), args.batch_size), desc="Processing batches"):
@@ -355,6 +377,10 @@ def main():
         total_compress_time += timing_info['compress_time_per_question'] * batch_size
         total_generate_time += timing_info['generate_time_per_question'] * batch_size
         total_inference_time += timing_info['total_inference_time_per_question'] * batch_size
+        
+        # Accumulate compression statistics
+        total_original_tokens_all += timing_info['original_tokens']
+        total_compressed_tokens_all += timing_info['compressed_tokens']
 
     # Calculate final metrics
     final_em = 100.0 * total_em / total_count if total_count > 0 else 0
@@ -364,6 +390,9 @@ def main():
     avg_compress_time = total_compress_time / total_count if total_count > 0 else 0
     avg_generate_time = total_generate_time / total_count if total_count > 0 else 0
     avg_inference_time = total_inference_time / total_count if total_count > 0 else 0
+    
+    # Calculate compression rate
+    compression_rate = total_compressed_tokens_all / total_original_tokens_all if total_original_tokens_all > 0 else 0
 
     final_results = {
         'count': total_count,
@@ -377,6 +406,7 @@ def main():
     print(f"Compression Time: {avg_compress_time:.4f} seconds")
     print(f"Answer Generation Time: {avg_generate_time:.4f} seconds")
     print(f"Total Inference Time: {avg_inference_time:.4f} seconds")
+    print(f"Average Compression Rate: {compression_rate:.3f}")
     print("="*80)
 
 if __name__ == "__main__":
