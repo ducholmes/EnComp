@@ -20,17 +20,17 @@ os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 MAX_OUT_LENGTH = 360
 MAX_IN_LENGTH = 9216
 
-# Load spaCy model for sentence segmentation
-nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
+# Load spaCy model for sentence segmentation - optimize with disabled components
+nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec', 'attribute_ruler'])
 nlp.enable_pipe("senter")
 
 def preprocess_single_question(question_data_with_k):
         """Preprocess contexts for a single question. Used for parallel processing."""
         question_data, k = question_data_with_k
         
-        # Load spaCy model for this process (needed for multiprocessing)
+        # Load spaCy model for this process (needed for multiprocessing) - optimize with more exclusions
         import spacy
-        local_nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
+        local_nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec', 'attribute_ruler'])
         local_nlp.enable_pipe("senter")
         
         return preprocess_contexts(question_data, k, local_nlp)
@@ -219,7 +219,7 @@ class EndToEndPipeline:
         questions_with_k = [(q, self.k) for q in questions]
         
         # Use ProcessPoolExecutor for CPU-bound preprocessing
-        with ProcessPoolExecutor(max_workers=8) as executor:
+        with ProcessPoolExecutor(max_workers=os.cpu_count()-2) as executor:
             preprocessed_segments = list(tqdm(
                 executor.map(preprocess_single_question, questions_with_k),
                 total=len(questions),
@@ -235,28 +235,26 @@ class EndToEndPipeline:
         compressed_segments_batch = self.compress_contexts(batch_questions, batch_segments)
         compress_time = time.time() - compress_start
         
-        # Calculate compression statistics
+        # Pre-allocate lists for better performance
         total_original_tokens = 0
         total_compressed_tokens = 0
+        prompts = []
         
+        # Combine compression statistics calculation with prompt creation
         for i, (original_segments, compressed_segments) in enumerate(zip(batch_segments, compressed_segments_batch)):
             # Count tokens in original segments
             original_text = "\n".join(segment['text'] for segment in original_segments)
             original_tokens = count_tokens(original_text)
             
-            # Count tokens in compressed segments
-            compressed_text = "\n".join(segment['text'] for segment in compressed_segments)
-            compressed_tokens = count_tokens(compressed_text)
+            # Sort by score and combine (moved up to avoid redundant iteration)
+            compressed_segments.sort(key=lambda x: float(x['score']), reverse=True)
+            
+            # Count tokens in compressed segments and create final document
+            final_document = "\n".join(segment['text'] for segment in compressed_segments)
+            compressed_tokens = count_tokens(final_document)
             
             total_original_tokens += original_tokens
             total_compressed_tokens += compressed_tokens
-        
-        # Phase 2: Generate final documents and create prompts
-        prompts = []
-        for i, compressed_segments in enumerate(compressed_segments_batch):
-            # Sort by score and combine
-            compressed_segments.sort(key=lambda x: float(x['score']), reverse=True)
-            final_document = "\n".join(segment['text'] for segment in compressed_segments)
             
             # Create prompt
             prompt = self.format_prompt(batch_questions[i], final_document)
@@ -327,17 +325,16 @@ def main():
     # Preprocess all questions once at the beginning
     all_preprocessed_segments = pipeline.preprocess_all_questions(questions)
     
-    # Extract questions and ground truths
+    # Extract questions and ground truths with list comprehensions (faster)
     all_questions = [item['question'] for item in questions]
-    all_ground_truths = []
+    all_ground_truths = [
+        item.get('answer') or item.get('answers') 
+        for item in questions
+    ]
     
-    for item in questions:
-        if 'answer' in item:
-            all_ground_truths.append(item['answer'])
-        elif 'answers' in item:
-            all_ground_truths.append(item['answers'])
-        else:
-            raise ValueError(f"Item missing both 'answer' and 'answers' fields")
+    # Validate that all items have answers
+    if any(gt is None for gt in all_ground_truths):
+        raise ValueError("Some items missing both 'answer' and 'answers' fields")
 
     print(f"Processing {len(questions)} questions in batches of {args.batch_size}...")
 
