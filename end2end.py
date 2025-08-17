@@ -17,6 +17,7 @@ from utils import print_evaluation_results, format_prompt, generate_answers_api,
 
 warnings.filterwarnings("ignore")
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ["TOKENIZERS_PARALLELISM"] = "true"
 MAX_OUT_LENGTH = 360
 MAX_IN_LENGTH = 9216
 
@@ -39,11 +40,12 @@ class EndToEndPipeline:
     def __init__(self, compressor_model_path: str, reader_model_name: str = None, 
                  k: int = 10, t_doc: float = 0.12, min_delta: float = 0.01,
                  reader_batch_size: int = 8, use_auto_dtype: bool = False,
-                 api_model: str = None):
+                 api_model: str = None, use_raw: bool = False):
         self.k = k
         self.reader_batch_size = reader_batch_size  # Used as batch size for local model OR thread count for API
         self.use_api = api_model is not None
         self.api_model = api_model
+        self.use_raw = use_raw  # Skip compression if True
         
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
@@ -58,33 +60,41 @@ class EndToEndPipeline:
             print(f"Using Vertex AI API with model: {self.api_model}")
             print(f"API parallel threads: {self.reader_batch_size}")
         
-        # Load compressor model and tokenizer
-        print("Loading compressor model...")
-        config_path = os.path.join(compressor_model_path, "custom_config.json")
-        with open(config_path, "r") as f:
-            model_config = json.load(f)
+        print(f"Compression mode: {'DISABLED (raw contexts)' if self.use_raw else 'ENABLED'}")
         
-        self.compressor_tokenizer = AutoTokenizer.from_pretrained(model_config["model_name"])
-        self.compressor_model = TextProbNet.from_pretrained(
-            compressor_model_path, 
-            num_pooling_heads=8,
-            torch_dtype=torch.bfloat16,
-            attn_implementation="flash_attention_2"
-        )
-        self.compressor_model.to(self.device)
-        self.compressor_model.eval()
-        print(f"Compressor model loaded: {self.compressor_model.__class__.__name__}")
-        
-        # Initialize compressor
-        self.compressor = QueryAwareCompressor(
-            model=self.compressor_model,
-            tokenizer=self.compressor_tokenizer,
-            t_doc=t_doc,
-            min_delta_threshold=min_delta,
-            device=self.device,
-            hard_gate=True,
-            spacy=nlp
-        )
+        # Load compressor model and tokenizer only if not using raw mode
+        if not self.use_raw:
+            print("Loading compressor model...")
+            config_path = os.path.join(compressor_model_path, "custom_config.json")
+            with open(config_path, "r") as f:
+                model_config = json.load(f)
+            
+            self.compressor_tokenizer = AutoTokenizer.from_pretrained(model_config["model_name"])
+            self.compressor_model = TextProbNet.from_pretrained(
+                compressor_model_path, 
+                num_pooling_heads=8,
+                torch_dtype=torch.bfloat16,
+                attn_implementation="flash_attention_2"
+            )
+            self.compressor_model.to(self.device)
+            self.compressor_model.eval()
+            print(f"Compressor model loaded: {self.compressor_model.__class__.__name__}")
+            
+            # Initialize compressor
+            self.compressor = QueryAwareCompressor(
+                model=self.compressor_model,
+                tokenizer=self.compressor_tokenizer,
+                t_doc=t_doc,
+                min_delta_threshold=min_delta,
+                device=self.device,
+                hard_gate=True,
+                spacy=nlp
+            )
+        else:
+            print("Skipping compressor model loading (raw mode enabled)")
+            self.compressor_tokenizer = None
+            self.compressor_model = None
+            self.compressor = None
         
         # Load reader model only if not using API
         if not self.use_api:
@@ -135,7 +145,10 @@ class EndToEndPipeline:
         return preprocess_contexts(question_data, self.k, nlp)
 
     def compress_contexts(self, batch_questions: List[str], batch_segments: List[List[Dict]]) -> List[List[Dict]]:
-        """Compress contexts for a batch of questions."""
+        """Compress contexts for a batch of questions. In raw mode, returns original segments."""
+        if self.use_raw:
+            return batch_segments
+        
         # Prepare batch data for compression
         batch_compression_input = [(question, segments) for question, segments in zip(batch_questions, batch_segments)]
         
@@ -241,20 +254,19 @@ class EndToEndPipeline:
         prompts = []
         
         # Combine compression statistics calculation with prompt creation
-        for i, (original_segments, compressed_segments) in enumerate(zip(batch_segments, compressed_segments_batch)):
+        for i, (original_segments, processed_segments) in enumerate(zip(batch_segments, compressed_segments_batch)):
             # Count tokens in original segments
             original_text = "\n".join(segment['text'] for segment in original_segments)
             original_tokens = count_tokens(original_text)
             
-            # Sort by score and combine (moved up to avoid redundant iteration)
-            compressed_segments.sort(key=lambda x: float(x['score']), reverse=True)
+            processed_segments.sort(key=lambda x: float(x['score']), reverse=True)
             
-            # Count tokens in compressed segments and create final document
-            final_document = "\n".join(segment['text'] for segment in compressed_segments)
-            compressed_tokens = count_tokens(final_document)
+            # Count tokens in processed segments and create final document
+            final_document = "\n".join(segment['text'] for segment in processed_segments)
+            processed_tokens = count_tokens(final_document)
             
             total_original_tokens += original_tokens
-            total_compressed_tokens += compressed_tokens
+            total_compressed_tokens += processed_tokens
             
             # Create prompt
             prompt = self.format_prompt(batch_questions[i], final_document)
@@ -293,6 +305,7 @@ def main():
     parser.add_argument('--min_delta', type=float, default=0.01, help='Minimum delta for compression')
     parser.add_argument('--auto_dtype', '-ad', action='store_true', help='Use torch_dtype="auto" for reader model loading')
     parser.add_argument('--api', '-api', type=str, default=None, help='Vertex AI model name. If set, uses API instead of local')
+    parser.add_argument('--raw', action='store_true', help='Skip compression and use raw contexts for baseline comparison')
 
     args = parser.parse_args()
 
@@ -309,7 +322,8 @@ def main():
         min_delta=args.min_delta,
         reader_batch_size=args.reader_batch_size,
         use_auto_dtype=args.auto_dtype,
-        api_model=args.api
+        api_model=args.api,
+        use_raw=args.raw
     )
 
     # Load input data
