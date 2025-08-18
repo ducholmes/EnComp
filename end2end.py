@@ -300,7 +300,7 @@ def main():
     parser.add_argument('--reader_model_name', '-rm', default="meta-llama/Meta-Llama-3.1-8B-Instruct")
     parser.add_argument('--batch_size', '-b', type=int, default=12, help='Number of queries to process per batch')
     parser.add_argument('--k', '-k', type=int, default=5, help='Top k contexts to process')
-    parser.add_argument('--reader_batch_size', '-rb', type=int, default=12, help='Batch size for reader')
+    parser.add_argument('--reader_batch_size', '-rb', type=int, default=8, help='Batch size for reader')
     parser.add_argument('--t_doc', type=float, default=0.12, help='t_doc for document compression')
     parser.add_argument('--min_delta', type=float, default=0.01, help='Minimum delta for compression')
     parser.add_argument('--auto_dtype', '-ad', action='store_true', help='Use torch_dtype="auto" for reader model loading')
