@@ -99,7 +99,7 @@ class LlamaBatchProcessor:
             Formatted prompt string.
         """
         messages = [
-            {"role": "user", "content": f"Context information is: ```{context}```\n\nGiven provided context (might not be sufficient for below query), answer the query without any explanation.\nQuery: `{question}`\nAnswer:"}
+            {"role": "user", "content": f"Context information is: ```{context}```\n\nGiven provided context (might not be sufficient for below query), answer the query without any explanation.\nQuery: `{question}`\nAnswer (in plain text):"}
         ]
         
         return self.tokenizer.apply_chat_template(

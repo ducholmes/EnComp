@@ -296,9 +296,9 @@ def main():
     parser.add_argument('--input', '-i', required=True, help='Input JSON file')
     parser.add_argument('--output', '-o', required=True, help='Output JSON file')
     parser.add_argument('--k', '-k', type=int, default=10, help='Top k contexts to process')
-    parser.add_argument('--batch_size', '-b', type=int, default=48, help='Batch size for processing')
+    parser.add_argument('--batch_size', '-b', type=int, default=32, help='Batch size for processing')
     parser.add_argument('--model_path', '-m', required=True, help='Path to the model directory')
-    parser.add_argument('--t_doc', type=float, default=0.22, help='t_doc for document compression')
+    parser.add_argument('--t_doc', type=float, default=0.12, help='t_doc for document compression')
     parser.add_argument('--min_delta', type=float, default=0.01, help='Minimum delta for compression')
 
     args = parser.parse_args()
