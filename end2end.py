@@ -298,7 +298,7 @@ def main():
     parser.add_argument('--input', '-i', required=True, help='Input JSON file')
     parser.add_argument('--compressor_model_path', '-cm', required=True, help='Path to the compressor model directory')
     parser.add_argument('--reader_model_name', '-rm', default="meta-llama/Meta-Llama-3.1-8B-Instruct")
-    parser.add_argument('--batch_size', '-b', type=int, default=12, help='Number of queries to process per batch')
+    parser.add_argument('--batch_size', '-b', type=int, default=16, help='Number of queries to process per batch')
     parser.add_argument('--k', '-k', type=int, default=5, help='Top k contexts to process')
     parser.add_argument('--reader_batch_size', '-rb', type=int, default=8, help='Batch size for reader')
     parser.add_argument('--t_doc', type=float, default=0.12, help='t_doc for document compression')
