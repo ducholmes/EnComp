@@ -143,7 +143,7 @@ def merge_overlapping_segments(segments: List[Dict]) -> List[Dict]:
 def add_title_prefix(segment: Dict) -> Dict:
     """Add title prefix to segment if title is not in the text."""
     if segment['title'].lower() not in segment['text'].lower():
-        segment['text'] = f"{segment['title']}: {segment['text']}"
+        segment['text'] = f"{segment['title']}. {segment['text']}"
     return segment
 
 def group_short_segments(segments: List[Dict]) -> List[Dict]:
@@ -172,7 +172,7 @@ def group_short_segments(segments: List[Dict]) -> List[Dict]:
         
         segment_sentences = count_sentences(segment['text'])
         
-        if current_sentence_count + segment_sentences <= 15:
+        if current_sentence_count + segment_sentences <= 12:
             current_group.append(segment)
             current_sentence_count += segment_sentences
         else:
