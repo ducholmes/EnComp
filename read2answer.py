@@ -129,7 +129,7 @@ class LlamaBatchProcessor:
     def process_batch(self, prompts: List[str],
                      batch_size: int = 32,
                      max_new_tokens: int = 60,
-                     temperature: float = 0.1,
+                     temperature: float = 0.0001,
                      top_p: float = 1.0,
                      do_sample: bool = True) -> List[str]:
         """
