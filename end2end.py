@@ -18,7 +18,7 @@ from utils import print_evaluation_results, format_prompt, generate_answers_api,
 warnings.filterwarnings("ignore")
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["TOKENIZERS_PARALLELISM"] = "true"
-MAX_OUT_LENGTH = 360
+MAX_OUT_LENGTH = 120
 MAX_IN_LENGTH = 9216
 
 # Load spaCy model for sentence segmentation - optimize with disabled components
