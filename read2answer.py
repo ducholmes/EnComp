@@ -367,7 +367,7 @@ def main():
     parser.add_argument("--output_file", type=str, default=None, help="Path to save the results.")
     parser.add_argument("--full_precision", "-f", action="store_true", help="Use float32 instead of bfloat16 for full precision.")
     parser.add_argument("--api", "-api", type=str, default=None, help="Vertex AI model name. If set, uses API instead of local model.")
-    parser.add_argument("--max_new_tokens", type=int, default=360, help="Maximum new tokens to generate.")
+    parser.add_argument("--max_new_tokens", type=int, default=120, help="Maximum new tokens to generate.")
     args = parser.parse_args()
 
     # Validate arguments

@@ -25,12 +25,12 @@ except Exception as e:
 
 def ask_vertex(prompt, 
                model=DEFAULT_MODEL,
-               max_retries=4, 
+               max_retries=5, 
                retry_delay=5, 
                mock=False,
                temperature=0.0001,
                top_p=1.0,
-               max_output_tokens=360):
+               max_output_tokens=120):
     """ 
     Returns:
         Generated text response or None if failed
@@ -95,7 +95,7 @@ def ask_vertex(prompt,
                     'top_p': top_p,
                     'max_tokens': max_output_tokens,
                     'provider': {
-                        'quantizations': ['bf16', 'fp16']
+                        'quantizations': ['bf16', 'fp16', 'fp8', 'int8']
                     }
                 }
                 
