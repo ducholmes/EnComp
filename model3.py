@@ -89,7 +89,7 @@ class MultiHeadAttentionPooling(nn.Module):
 class TextProbNet(nn.Module):
     """
     End-to-end model using a Transformer encoder (e.g., ModernBERT)
-    followed by a Multi-Head Attention Pooling head to output a score (using GELU).
+    followed by a Multi-Head Attention Pooling head to output a score.
     """
     def __init__(
         self,
