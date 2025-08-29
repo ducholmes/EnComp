@@ -27,7 +27,7 @@ from data_load_a import (
     SentImpSet,
     collate_fn_sent_imp,
 )
-from loss_c import SentenceImportanceLoss
+from loss_a import SentenceImportanceLoss
 from model3 import TextProbNet
 
 def validate_model(model, val_dataloader, loss_criterion, device):
@@ -378,7 +378,7 @@ if __name__ == "__main__":
     parser.add_argument("--gradient_checkpointing", default=True, help="Enable gradient checkpointing in base model.")
     parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["none", "sdpa", "flash_attention_2"])
     parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
-    parser.add_argument("--num_epochs", type=int, default=18, help="Number of training epochs.")
+    parser.add_argument("--num_epochs", type=int, default=15, help="Number of training epochs.")
     parser.add_argument("--per_device_batch_size", type=int, default=1, help="Batch size per GPU (micro-batch).")
     parser.add_argument("--lr", type=float, default=7e-5, help="Learning rate.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-8, help="AdamW epsilon.")
@@ -389,7 +389,7 @@ if __name__ == "__main__":
     parser.add_argument("--margin_m2", type=float, default=0.35)
     parser.add_argument("--margin_m3", type=float, default=0.035)
     parser.add_argument("--alpha", type=float, default=1.5)
-    parser.add_argument("--beta", type=float, default=1.5)
+    parser.add_argument("--beta", type=float, default=1.25)
     parser.add_argument("--gamma", type=float, default=1.0)
     parser.add_argument("--labelf", action="store_true")
 
