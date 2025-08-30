@@ -38,36 +38,8 @@ and L_noncrit=j∈N∑​max(0,Δj​+m3​)
 
 So, the total loss: L=αLrank+βLcrit​+γLnoncrit​
 
-then I can tune those hyper-params. I did the implementation and trained with early stopping and more. Everything looks fine but I only have 74% F1 after doing evaluation. Inference logic is that: I have minimum positive delta, I rank these delta, I use percentile threshold to take some sentences to give positive label, and the rest would have negative.
-
-
-However, I hadn't considered enough cases until I realized that many data samples has the case of: None of the sentences in a given full_context has any clue (fully or partial cue or hint to support/help to answer the query). That mean we don't have any critical sentences within that data sample. In that case, some suggested me to use direct classification loss, but I don't feel good about using it at the same time with my margin rank loss setup for now. (could be just feeling). Is there anyway that we can modify the margin ranking loss but still cover that case in data sample ?
-
-After that, I got suggestion to use regularization, you can check the attached loss script to understand the regularization term which is revised into the original loss. But when I used this new loss to train and the suprised result is it's very hard to make the loss go down. Morever, after long training, I did evaluation and I got only 2% F1 (huge loss, from 74%)
-
-Please consider everything carefully and suggest me next move to mitigate the problem with "None of the sentences in a given full_context has any clue (fully or partial cue or hint to support/help to answer the query)" and improve the F1.
-
+Updated Loss: we included BCE loss in loss_a script.
 --------------------------------------------------
 To train with Deberta-V3, we need to upgrade SentencePiece, Transformers and Pytorch=2.6. Attn_implement should be 'eager'
-
--------------------------------
-Don't trust LLM 100% for soft label on `no` case! So, join `yes` case from HQA and soft label. 
-Think about the merge & decompose (sentence segmentation) tomorrow for good sentence spliting.
-
 ------------------------------
 If using gemini-2.5 by vertex-ai, we must install gcloud cli and this https://cloud.google.com/vertex-ai/docs/authentication
-
---------------------------------------------------
-python eval_bert_m3_a.py saved/new_ep3/  hqa/new_train_processed.json --labelf   --strategy_configs_json '{"loss_aware": {"m1": 0.4, "m2": 0.3}}'
---------------------------------------------------
-NOTICE:
-- the new DocFirstInferenceStrategy gave a good recall than before!
-
-TODO: 
-- [x] Revise the eval script to saved down the model output (p scores) to file (either run directly or load p score from file)
-- [x] Also in the same eval script, at the same time for another report, find the special best which having best avg(F1, Recall).
-- [x] Tune the `T_rescue_delta` which is from the new DocFirstInferenceStrategy with given p score list from saved pickle files
-- [x] Review the AdaptiveThresholdStrategy by the discussion of: "is clever, but finding the "largest gap" can be sensitive to outliers." Let see exactly what AdaptiveThresholdStrategy do, sort the delta and find the gap or what.
-- [x] Fix the group data script to avoid too long context (over 18 sentences) in the case of grouping small (<=3 sentences). Note, natural long context is infact, no touch.
-- [x] Trying to assign higher weights to longer contexts in the loss function during training. This penalizes errors on long contexts more heavily, encouraging the model to prioritize them. (Similarly for too short context)
-- [x] Add negative from other question
