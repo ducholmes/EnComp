@@ -18,11 +18,11 @@ nlp.enable_pipe("senter")
 MAX_SENTS_FOR_REMOVAL = 54
 
 # Augmentation parameters - MUCH more conservative
-DROP_EXTRA_CRITICAL_PROB = 0.1  # chance to drop extra non-critical when dropping critical
-DROP_EXTRA_NONCRIT_PROB = 0.1   # chance to drop extra non-critical when dropping non-critical  
-PUNCTUATION_INSERTION_PROB = 0.2  # chance to insert punctuation between sentences
+DROP_EXTRA_CRITICAL_PROB = 0.05  # chance to drop extra non-critical when dropping critical
+DROP_EXTRA_NONCRIT_PROB = 0.05   # chance to drop extra non-critical when dropping non-critical  
+PUNCTUATION_INSERTION_PROB = 0.05  # chance to insert punctuation between sentences
 START_END_INSERTION_PROB = 0.05   # chance to add start/end words
-OVERALL_AUGMENTATION_PROB = 0.3   # Only apply augmentation to 30% of examples
+OVERALL_AUGMENTATION_PROB = 0.2   # Only apply augmentation to 30% of examples
 
 # Predefined sets for augmentation (optimized lookup)
 HARMLESS_PUNCTUATIONS = frozenset([',', ';', '/', '~', '•', '|', '→', '→', '※', '◦', '‣'])
