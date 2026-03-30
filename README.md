@@ -1,5 +1,41 @@
 # Compressor
 
+## Amortized LOO Revision
+
+The repository now supports two model variants:
+
+- `legacy`: the original explicit leave-one-out scorer that evaluates the full chunk and each redacted chunk separately.
+- `amortized`: a single-pass scorer that keeps the same marginal-contribution target but predicts all sentence deltas from one full-context encoding.
+
+The intended framing is:
+
+- preserve global context,
+- amortize counterfactual sentence deletion,
+- keep explicit redaction only as the teacher path during training.
+
+For the amortized model, one encoder pass over `(query, full_chunk)` produces:
+
+- one chunk-level clue-richness logit,
+- one contextualized representation per sentence,
+- one predicted delta per sentence.
+
+At inference time, amortized checkpoints remove the redacted-input loop entirely. `compress.py`, `compress2json.py`, and `eval_bert_m3.py` will auto-detect `model_variant="amortized"` from the saved checkpoint config and run the single-pass path.
+
+### Training the amortized model
+
+Use:
+
+```bash
+python train_m3_amortized.py data.json --saved_models saved_amortized
+```
+
+Training still builds explicit leave-one-out teacher targets inside each batch, but the student model only encodes the full chunk once per example. The loss combines:
+
+- Smooth L1 distillation onto teacher deltas,
+- margin-based ranking between critical and non-critical sentences,
+- document-level BCE calibration,
+- clue-free chunk calibration to keep no-answer chunks near zero sentence contribution.
+
 I have a problem that can formulate by math.
 
 Let's say I have q=query, full=concatenate ([list of sentences, from s_0 to s_n-1]), s_0 to s_n-1 is these sentences from the full.

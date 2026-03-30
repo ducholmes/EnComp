@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from tqdm import tqdm
 
 # Load spaCy model for sentence segmentation
-nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
+nlp = spacy.load("en_core_web_md", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
 nlp.enable_pipe("senter")
 ENCODING = tiktoken.get_encoding("cl100k_base")
 

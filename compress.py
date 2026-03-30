@@ -5,6 +5,7 @@ from transformers import AutoTokenizer
 from typing import List, Tuple
 from spacy.language import Language
 from tqdm import tqdm
+from amortized_data import build_amortized_student_batch
 from infer_m3_a import DocFirstInferenceStrategy, AdaptiveThresholdStrategy
 
 MAX_LENGTH = 2048
@@ -76,6 +77,108 @@ class QueryAwareCompressor:
         """
         if not batch_data:
             return []
+
+        if getattr(self.model, "model_variant", "legacy") == "amortized":
+            final_compressed_data = [
+                [None for _ in paragraphs]
+                for _, paragraphs in batch_data
+            ]
+            inference_examples = []
+            paragraph_metadata = []
+
+            for batch_item_idx, (question, paragraphs) in enumerate(batch_data):
+                for paragraph_idx, paragraph_data in enumerate(paragraphs):
+                    paragraph_text = paragraph_data["text"]
+                    doc = self.nlp(paragraph_text)
+                    sentences = [sent.text.strip() for sent in doc.sents if sent.text.strip()]
+
+                    if not sentences:
+                        final_compressed_data[batch_item_idx][paragraph_idx] = {
+                            **paragraph_data,
+                            "text": "",
+                        }
+                        continue
+
+                    inference_examples.append(
+                        {
+                            "example_id": len(inference_examples),
+                            "question": question,
+                            "full_context": paragraph_text,
+                            "sentence_texts": sentences,
+                            "labels": [0] * len(sentences),
+                        }
+                    )
+                    paragraph_metadata.append((batch_item_idx, paragraph_idx, sentences, paragraph_data))
+
+            if not inference_examples:
+                return final_compressed_data
+
+            student_batch = build_amortized_student_batch(
+                batch_of_examples=inference_examples,
+                tokenizer=self.tokenizer,
+                max_length=MAX_LENGTH,
+            )
+
+            chunk_logits_batches = []
+            sentence_delta_batches = []
+            sentence_valid_batches = []
+            use_bfloat16 = self.device.type == "cuda"
+
+            with torch.inference_mode():
+                for i in tqdm(
+                    range(0, student_batch["input_ids"].size(0), infer_bs),
+                    desc="Inference",
+                    leave=False,
+                ):
+                    ids = student_batch["input_ids"][i : i + infer_bs].to(self.device)
+                    mask = student_batch["attention_mask"][i : i + infer_bs].to(self.device)
+                    sentence_mask = student_batch["sentence_token_mask"][i : i + infer_bs].to(self.device)
+
+                    with autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_bfloat16):
+                        outputs = self.model(
+                            input_ids=ids,
+                            attention_mask=mask,
+                            sentence_token_mask=sentence_mask,
+                        )
+                    chunk_logits_batches.append(outputs["chunk_logits"].cpu().float())
+                    sentence_delta_batches.append(outputs["sentence_deltas"].cpu().float())
+                    sentence_valid_batches.append(outputs["sentence_valid_mask"].cpu())
+
+            chunk_logits = torch.cat(chunk_logits_batches, dim=0)
+            sentence_deltas = torch.cat(sentence_delta_batches, dim=0)
+            sentence_valid_mask = torch.cat(sentence_valid_batches, dim=0)
+
+            for row_idx, (batch_item_idx, paragraph_idx, sentences, paragraph_data) in enumerate(paragraph_metadata):
+                valid_sentence_indices = [
+                    sent_idx
+                    for sent_idx in range(len(sentences))
+                    if sentence_valid_mask[row_idx, sent_idx].item()
+                ]
+                predicted_labels = ["no"] * len(sentences)
+                if valid_sentence_indices:
+                    dense_deltas = {
+                        dense_idx: float(sentence_deltas[row_idx, original_idx].item())
+                        for dense_idx, original_idx in enumerate(valid_sentence_indices)
+                    }
+                    dense_predictions = self.inference_strategy.predict_critical_sentences(
+                        deltas=dense_deltas,
+                        p0=float(chunk_logits[row_idx].item()),
+                    )
+                    for dense_idx, original_idx in enumerate(valid_sentence_indices):
+                        if dense_idx < len(dense_predictions):
+                            predicted_labels[original_idx] = dense_predictions[dense_idx]
+
+                critical_sentences = [
+                    sentences[i]
+                    for i, label in enumerate(predicted_labels)
+                    if label == "yes"
+                ]
+                final_compressed_data[batch_item_idx][paragraph_idx] = {
+                    **paragraph_data,
+                    "text": " ".join(critical_sentences),
+                }
+
+            return final_compressed_data
 
         all_texts_to_tokenize = []
         # Maps a flat index in all_texts_to_tokenize back to its origin.

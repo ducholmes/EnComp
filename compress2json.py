@@ -15,7 +15,7 @@ from compress import QueryAwareCompressor
 
 
 # Load spaCy model for sentence segmentation
-nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
+nlp = spacy.load("en_core_web_md", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
 nlp.enable_pipe("senter")
 
 def count_sentences(text: str) -> int:

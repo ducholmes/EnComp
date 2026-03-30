@@ -11,7 +11,7 @@ random.seed(SEED_NUM)
 rng = random.Random(SEED_NUM)
 
 # Load SpaCy model for sentence segmentation
-nlp = spacy.load("en_core_web_sm",exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
+nlp = spacy.load("en_core_web_md",exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
 nlp.enable_pipe("senter")
 
 # Define the maximum number of sentences to process for removal per example

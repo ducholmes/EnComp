@@ -140,7 +140,7 @@ def main():
     # ------------------------------------------------------------------
     print("Running spaCy sentence splitting...")
     nlp = spacy.load(
-        "en_core_web_sm",
+        "en_core_web_md",
         exclude=["tagger", "parser", "ner", "lemmatizer", "tok2vec", "attribute_ruler"],
     )
     nlp.enable_pipe("senter")

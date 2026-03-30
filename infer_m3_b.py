@@ -6,6 +6,8 @@ import torch.nn as nn
 from collections import defaultdict
 from scipy import stats
 
+from amortized_data import build_amortized_student_batch
+
 
 class BaseInferenceStrategy:
     """Enhanced base class with common utilities"""
@@ -288,9 +290,94 @@ def run_enhanced_inference(
         raise ValueError(f"Unknown strategy: {strategy}. Available: {list(strategy_map.keys())}")
     
     inference_strategy = strategy_map[strategy](**strategy_kwargs)
-    
     model.eval()
     model.to(device)
+
+    if getattr(model, "model_variant", "legacy") == "amortized":
+        batch_examples = []
+        for example_index, data_example in enumerate(data_examples):
+            sentences_data = data_example.get("sentences", [])
+            batch_examples.append(
+                {
+                    "example_id": example_index,
+                    "question": data_example["question"],
+                    "full_context": data_example["full_context"],
+                    "sentence_texts": [s_data["sentence"] for s_data in sentences_data],
+                    "labels": [
+                        1 if "yes" in s_data.get("label", "").lower() else 0
+                        for s_data in sentences_data
+                    ],
+                }
+            )
+
+        student_batch = build_amortized_student_batch(
+            batch_of_examples=batch_examples,
+            tokenizer=tokenizer,
+            max_length=max_length,
+        )
+
+        with torch.inference_mode():
+            use_bfloat16 = device.type == "cuda"
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bfloat16):
+                outputs = model(
+                    input_ids=student_batch["input_ids"].to(device),
+                    attention_mask=student_batch["attention_mask"].to(device),
+                    sentence_token_mask=student_batch["sentence_token_mask"].to(device),
+                )
+
+        chunk_logits = outputs["chunk_logits"].detach().cpu()
+        sentence_deltas = outputs["sentence_deltas"].detach().cpu()
+        sentence_valid_mask = outputs["sentence_valid_mask"].detach().cpu()
+
+        processed_examples = []
+        for example_index, data_example in enumerate(data_examples):
+            out_example = data_example.copy()
+            sentences_data = out_example.get("sentences", [])
+            n_sentences = len(sentences_data)
+
+            if n_sentences == 0:
+                out_example["sentences"] = []
+                processed_examples.append(out_example)
+                continue
+
+            context_info = {
+                "n_sentences": n_sentences,
+                "example_index": example_index,
+                "question_length": len(data_example["question"].split()),
+                "context_length": len(data_example["full_context"].split()),
+                "chunk_logit": float(chunk_logits[example_index].item()),
+            }
+
+            valid_sentence_indices = [
+                sent_idx
+                for sent_idx in range(n_sentences)
+                if sentence_valid_mask[example_index, sent_idx].item()
+            ]
+            predicted_labels = ["no"] * n_sentences
+            if valid_sentence_indices:
+                dense_deltas = {
+                    dense_idx: float(sentence_deltas[example_index, original_idx].item())
+                    for dense_idx, original_idx in enumerate(valid_sentence_indices)
+                }
+                dense_predictions = inference_strategy.predict_critical_sentences(
+                    dense_deltas,
+                    min_positive_delta=min_positive_delta,
+                    context_info=context_info,
+                    **strategy_kwargs,
+                )
+                for dense_idx, original_idx in enumerate(valid_sentence_indices):
+                    if dense_idx < len(dense_predictions):
+                        predicted_labels[original_idx] = dense_predictions[dense_idx]
+
+            updated_sentences = []
+            for sent_idx, sentence_original in enumerate(sentences_data):
+                sentence_copy = sentence_original.copy()
+                sentence_copy["predicted"] = predicted_labels[sent_idx] if sent_idx < len(predicted_labels) else "no"
+                updated_sentences.append(sentence_copy)
+            out_example["sentences"] = updated_sentences
+            processed_examples.append(out_example)
+
+        return processed_examples
 
     all_texts_to_tokenize: List[Tuple[str, str]] = []
     batch_map: List[Tuple[int, int]] = []
@@ -347,7 +434,8 @@ def run_enhanced_inference(
         attention_all = tokenized_inputs["attention_mask"]
         batched_scores_lst = []
 
-        with torch.inference_mode(), torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+        use_bfloat16 = device.type == "cuda"
+        with torch.inference_mode(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bfloat16):
             for j in range(0, input_ids_all.size(0), micro_bs):
                 ids = input_ids_all[j : j+micro_bs].to(device)
                 mask = attention_all[j : j+micro_bs].to(device)

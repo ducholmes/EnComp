@@ -22,7 +22,7 @@ MAX_OUT_LENGTH = 120
 MAX_IN_LENGTH = 9216
 
 # Load spaCy model for sentence segmentation - optimize with disabled components
-nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec', 'attribute_ruler'])
+nlp = spacy.load("en_core_web_md", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec', 'attribute_ruler'])
 nlp.enable_pipe("senter")
 
 def preprocess_single_question(question_data_with_k):
@@ -31,7 +31,7 @@ def preprocess_single_question(question_data_with_k):
         
         # Load spaCy model for this process (needed for multiprocessing) - optimize with more exclusions
         import spacy
-        local_nlp = spacy.load("en_core_web_sm", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec', 'attribute_ruler'])
+        local_nlp = spacy.load("en_core_web_md", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec', 'attribute_ruler'])
         local_nlp.enable_pipe("senter")
         
         return preprocess_contexts(question_data, k, local_nlp)

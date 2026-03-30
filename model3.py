@@ -85,6 +85,47 @@ class MultiHeadAttentionPooling(nn.Module):
 
         return pooled_output, avg_attention_weights
 
+class SentenceDeltaHead(nn.Module):
+    """Predicts contextualized per-sentence marginal contributions from one full encoding."""
+
+    def __init__(self, hidden_dim, dropout_rate=0.1):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.fusion = nn.Sequential(
+            nn.Linear(hidden_dim * 3, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout_rate),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout_rate),
+        )
+        self.output = nn.Linear(hidden_dim, 1)
+        self._reset_parameters()
+
+    def _reset_parameters(self):
+        for module in self.fusion:
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+        nn.init.xavier_uniform_(self.output.weight)
+        if self.output.bias is not None:
+            nn.init.zeros_(self.output.bias)
+
+    def forward(self, sentence_embeddings, global_embedding):
+        global_features = global_embedding.unsqueeze(1).expand(-1, sentence_embeddings.size(1), -1)
+        fused = torch.cat(
+            [
+                sentence_embeddings,
+                global_features,
+                sentence_embeddings * global_features,
+            ],
+            dim=-1,
+        )
+        contextualized = self.fusion(fused)
+        deltas = self.output(contextualized).squeeze(-1)
+        return contextualized, deltas
+
 # --- Revised TextProbNet ---
 class TextProbNet(nn.Module):
     """
@@ -96,6 +137,7 @@ class TextProbNet(nn.Module):
         model_name="answerdotai/ModernBERT-large",
         dropout_rate=0.1,
         num_pooling_heads=8,
+        model_variant="legacy",
         attn_implementation=None,
         gradient_checkpointing=False,
         **kwargs
@@ -103,6 +145,10 @@ class TextProbNet(nn.Module):
         super().__init__()
         self.model_name = model_name
         self.num_pooling_heads = num_pooling_heads
+        self.model_variant = model_variant
+
+        if self.model_variant not in {"legacy", "amortized"}:
+            raise ValueError(f"Unsupported model_variant: {self.model_variant}")
 
         try:
             config = AutoConfig.from_pretrained(
@@ -156,8 +202,25 @@ class TextProbNet(nn.Module):
 
         self.dropout = nn.Dropout(dropout_rate)
         self.final_classifier = nn.Linear(self.hidden_dim, 1)
+        if self.model_variant == "amortized":
+            self.sentence_delta_head = SentenceDeltaHead(
+                hidden_dim=self.hidden_dim,
+                dropout_rate=dropout_rate,
+            )
 
-    def forward(self, input_ids, attention_mask):
+    def _pool_sentence_embeddings(self, sequence_output, sentence_token_mask):
+        if sentence_token_mask is None:
+            return None, None
+
+        sentence_token_mask = sentence_token_mask.to(device=sequence_output.device, dtype=sequence_output.dtype)
+        token_counts = sentence_token_mask.sum(dim=-1, keepdim=True)
+        safe_counts = token_counts.clamp_min(1.0)
+        sentence_embeddings = torch.einsum("bsh,bns->bnh", sequence_output, sentence_token_mask) / safe_counts
+        sentence_valid_mask = token_counts.squeeze(-1) > 0
+        sentence_embeddings = sentence_embeddings * sentence_valid_mask.unsqueeze(-1)
+        return sentence_embeddings, sentence_valid_mask
+
+    def forward(self, input_ids, attention_mask, sentence_token_mask=None):
         outputs = self.bert(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -172,10 +235,31 @@ class TextProbNet(nn.Module):
             attention_mask=attention_mask,
         )
 
+        global_embedding = pooled_output
         pooled_output = self.dropout(pooled_output)
         logits = self.final_classifier(pooled_output)
 
-        return logits.squeeze(-1), avg_attention_weights
+        if self.model_variant != "amortized" or sentence_token_mask is None:
+            return logits.squeeze(-1), avg_attention_weights
+
+        sentence_embeddings, sentence_valid_mask = self._pool_sentence_embeddings(
+            sequence_output=sequence_output,
+            sentence_token_mask=sentence_token_mask,
+        )
+        contextualized_sentence_embeddings, sentence_deltas = self.sentence_delta_head(
+            sentence_embeddings=sentence_embeddings,
+            global_embedding=global_embedding,
+        )
+        sentence_deltas = sentence_deltas.masked_fill(~sentence_valid_mask, 0.0)
+
+        return {
+            "chunk_logits": logits.squeeze(-1),
+            "avg_attention_weights": avg_attention_weights,
+            "sentence_embeddings": sentence_embeddings,
+            "contextualized_sentence_embeddings": contextualized_sentence_embeddings,
+            "sentence_deltas": sentence_deltas,
+            "sentence_valid_mask": sentence_valid_mask,
+        }
 
     def merge_lora_weights(self):
         """
@@ -209,6 +293,7 @@ class TextProbNet(nn.Module):
             "num_pooling_heads": self.num_pooling_heads,
             "hidden_dim": self.hidden_dim,
             "dropout_rate": self.dropout.p,
+            "model_variant": self.model_variant,
         }
         config_path = os.path.join(save_directory, "custom_config.json")
         print(f"Saving custom model config to {config_path}")
@@ -233,12 +318,20 @@ class TextProbNet(nn.Module):
             "model_name": config.get("model_name"),
             "num_pooling_heads": config.get("num_pooling_heads", 8),
             "dropout_rate": config.get("dropout_rate", 0.1),
+            "model_variant": config.get("model_variant", "legacy"),
         }
         if not init_params["model_name"]:
             raise ValueError("'model_name' is missing from the configuration.")
 
         final_init_kwargs = {**init_params, **kwargs}
-        constructor_args_keys = ["model_name", "dropout_rate", "num_pooling_heads", "attn_implementation", "gradient_checkpointing"]
+        constructor_args_keys = [
+            "model_name",
+            "dropout_rate",
+            "num_pooling_heads",
+            "model_variant",
+            "attn_implementation",
+            "gradient_checkpointing",
+        ]
         actual_constructor_args = {
             key: final_init_kwargs[key] for key in constructor_args_keys if key in final_init_kwargs
         }
