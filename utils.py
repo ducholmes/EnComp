@@ -2,16 +2,51 @@ import string
 import unicodedata
 import regex
 import spacy
-import tiktoken
+import warnings
 from collections import Counter
 from typing import List, Union, Any, Dict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from tqdm import tqdm
 
+try:
+    import tiktoken
+except ModuleNotFoundError:
+    tiktoken = None
+
+
+def load_spacy_pipeline(
+    preferred_models: List[str] = None,
+    exclude: List[str] = None,
+):
+    preferred_models = preferred_models or ["en_core_web_md", "en_core_web_sm"]
+    exclude = exclude or ['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec']
+
+    for model_name in preferred_models:
+        try:
+            model = spacy.load(model_name, exclude=exclude)
+            if "senter" not in model.pipe_names and "sentencizer" not in model.pipe_names:
+                try:
+                    model.enable_pipe("senter")
+                except Exception:
+                    model.add_pipe("sentencizer")
+            return model
+        except OSError:
+            continue
+
+    warnings.warn(
+        "Falling back to spacy.blank('en') because no English spaCy model is installed. "
+        "Sentence splitting quality may be worse."
+    )
+    model = spacy.blank("en")
+    if "sentencizer" not in model.pipe_names:
+        model.add_pipe("sentencizer")
+    return model
+
+
 # Load spaCy model for sentence segmentation
-nlp = spacy.load("en_core_web_md", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
-nlp.enable_pipe("senter")
-ENCODING = tiktoken.get_encoding("cl100k_base")
+nlp = load_spacy_pipeline()
+ENCODING = tiktoken.get_encoding("cl100k_base") if tiktoken is not None else None
+_TOKEN_COUNT_FALLBACK_WARNED = False
 
 def count_sentences(text: str, nlp_model=None) -> int:
     """Count the number of sentences in a text using spaCy."""
@@ -157,14 +192,24 @@ def generate_answers_api(prompts: List[str], api_model: str, max_workers: int = 
             print(f"Error in API call: {e}")
             return ""
     
-    # Use ThreadPoolExecutor for parallel API calls
+    responses = [""] * len(prompts)
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        responses = list(tqdm(
-            executor.map(call_api_single, prompts),
-            total=len(prompts),
+        futures = {
+            executor.submit(call_api_single, prompt): idx
+            for idx, prompt in enumerate(prompts)
+        }
+        for future in tqdm(
+            as_completed(futures),
+            total=len(futures),
             desc="Generating answers via API",
             leave=False,
-        ))
+        ):
+            idx = futures[future]
+            try:
+                responses[idx] = future.result()
+            except Exception as e:
+                print(f"Error in API future: {e}")
+                responses[idx] = ""
     
     return responses
 
@@ -339,4 +384,13 @@ def preprocess_contexts(question_data: Dict, k: int, nlp_model=None) -> List[Dic
 
 def count_tokens(text: str) -> int:
     """Count tokens in text using tiktoken."""
-    return len(ENCODING.encode(text))
+    global _TOKEN_COUNT_FALLBACK_WARNED
+    if ENCODING is not None:
+        return len(ENCODING.encode(text))
+
+    if not _TOKEN_COUNT_FALLBACK_WARNED:
+        warnings.warn(
+            "tiktoken is not installed. Falling back to whitespace-based token counting."
+        )
+        _TOKEN_COUNT_FALLBACK_WARNED = True
+    return len(regex.findall(r"\S+", text))

@@ -1,26 +1,50 @@
 import time
 import requests
-from google import genai
-from google.genai import types
 import os
+from pathlib import Path
 
 DEFAULT_MODEL = "gemini-2.5-flash"
-CLIENT = genai.Client(
-    vertexai=True,
-    project="savefiles-185217",
-    location="us-central1", ## for llama 3 series
-    # location="us-east5", ## for llama 4 series
-)
+CLIENT = None
 
-# Load OpenRouter API key from file
-cache_dir = os.path.expanduser(".vscode")
-api_key_file = os.path.join(cache_dir, "openrouter_api_key.txt")
 
-try:
-    with open(api_key_file, 'r') as f:
-        OPENROUTER_API_KEY = f.read().strip()
-except Exception as e:
-    print(f"Error reading OpenRouter API key: {e}")
+def _get_vertex_client():
+    global CLIENT
+    if CLIENT is not None:
+        return CLIENT
+
+    from google import genai
+
+    CLIENT = genai.Client(
+        vertexai=True,
+        project="savefiles-185217",
+        location="us-central1", ## for llama 3 series
+        # location="us-east5", ## for llama 4 series
+    )
+    return CLIENT
+
+
+def _get_genai_types():
+    from google.genai import types
+    return types
+
+
+def _load_openrouter_api_key():
+    candidate_paths = [
+        Path.cwd() / ".vscode" / "openrouter_api_key.txt",
+        Path(__file__).resolve().parents[1] / ".vscode" / "openrouter_api_key.txt",
+        Path.home() / ".vscode" / "openrouter_api_key.txt",
+    ]
+
+    for path in candidate_paths:
+        if path.exists():
+            with path.open() as f:
+                key = f.read().strip()
+            if key:
+                return key
+
+    raise FileNotFoundError(
+        "Could not find a non-empty OpenRouter API key in .vscode/openrouter_api_key.txt"
+    )
 
 
 def ask_vertex(prompt, 
@@ -30,7 +54,8 @@ def ask_vertex(prompt,
                mock=False,
                temperature=0.0001,
                top_p=1.0,
-               max_output_tokens=120):
+               max_output_tokens=120,
+               request_timeout=45):
     """ 
     Returns:
         Generated text response or None if failed
@@ -46,6 +71,8 @@ def ask_vertex(prompt,
     while retries <= max_retries:
         try:
             if use_vertex:
+                types = _get_genai_types()
+                client = _get_vertex_client()
                 # Use Vertex AI for Gemini models
                 generate_content_config = types.GenerateContentConfig(
                     temperature=temperature,
@@ -66,7 +93,7 @@ def ask_vertex(prompt,
                     ),
                 ]
                 
-                response_stream = CLIENT.models.generate_content_stream(
+                response_stream = client.models.generate_content_stream(
                     model=model, 
                     contents=contents, 
                     config=generate_content_config
@@ -78,9 +105,12 @@ def ask_vertex(prompt,
                 return full_response.strip()
             else:
                 # Use OpenRouter for other models
+                openrouter_api_key = _load_openrouter_api_key()
                 headers = {
-                    'Authorization': f'Bearer {OPENROUTER_API_KEY}',
+                    'Authorization': f'Bearer {openrouter_api_key}',
                     'Content-Type': 'application/json',
+                    'HTTP-Referer': 'https://github.com/openai/codex',
+                    'X-Title': 'Compressor',
                 }
                 
                 payload = {
@@ -102,7 +132,8 @@ def ask_vertex(prompt,
                 response = requests.post(
                     'https://openrouter.ai/api/v1/chat/completions',
                     headers=headers,
-                    json=payload
+                    json=payload,
+                    timeout=request_timeout,
                 )
                 
                 response.raise_for_status()

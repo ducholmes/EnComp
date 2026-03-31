@@ -2,7 +2,6 @@ import json
 import argparse
 import os
 import time
-import spacy
 import torch
 from typing import List, Dict, Any, Tuple
 from tqdm import tqdm
@@ -13,7 +12,15 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 
 from model3 import TextProbNet
 from compress import QueryAwareCompressor
-from utils import print_evaluation_results, format_prompt, generate_answers_api, evaluate_batch, preprocess_contexts, count_tokens
+from utils import (
+    print_evaluation_results,
+    format_prompt,
+    generate_answers_api,
+    evaluate_batch,
+    preprocess_contexts,
+    count_tokens,
+    load_spacy_pipeline,
+)
 
 warnings.filterwarnings("ignore")
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
@@ -22,18 +29,20 @@ MAX_OUT_LENGTH = 120
 MAX_IN_LENGTH = 9216
 
 # Load spaCy model for sentence segmentation - optimize with disabled components
-nlp = spacy.load("en_core_web_md", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec', 'attribute_ruler'])
-nlp.enable_pipe("senter")
+SPACY_EXCLUDE = ['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec', 'attribute_ruler']
+nlp = load_spacy_pipeline(
+    preferred_models=["en_core_web_md", "en_core_web_sm"],
+    exclude=SPACY_EXCLUDE,
+)
 
 def preprocess_single_question(question_data_with_k):
         """Preprocess contexts for a single question. Used for parallel processing."""
         question_data, k = question_data_with_k
-        
-        # Load spaCy model for this process (needed for multiprocessing) - optimize with more exclusions
-        import spacy
-        local_nlp = spacy.load("en_core_web_md", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec', 'attribute_ruler'])
-        local_nlp.enable_pipe("senter")
-        
+
+        local_nlp = load_spacy_pipeline(
+            preferred_models=["en_core_web_md", "en_core_web_sm"],
+            exclude=SPACY_EXCLUDE,
+        )
         return preprocess_contexts(question_data, k, local_nlp)
 
 class EndToEndPipeline:
@@ -68,17 +77,41 @@ class EndToEndPipeline:
             config_path = os.path.join(compressor_model_path, "custom_config.json")
             with open(config_path, "r") as f:
                 model_config = json.load(f)
-            
-            self.compressor_tokenizer = AutoTokenizer.from_pretrained(model_config["model_name"])
-            self.compressor_model = TextProbNet.from_pretrained(
-                compressor_model_path, 
-                num_pooling_heads=8,
-                torch_dtype=torch.bfloat16,
-                attn_implementation="flash_attention_2"
-            )
+
+            self.compressor_tokenizer = AutoTokenizer.from_pretrained(compressor_model_path)
+            if model_config.get("model_variant", "legacy") == "amortized" and not self.compressor_tokenizer.is_fast:
+                raise ValueError(
+                    "Amortized checkpoints require a fast tokenizer with offset mappings. "
+                    f"Loaded tokenizer from {compressor_model_path} is not fast."
+                )
+
+            self.compressor_model = None
+            compressor_attn_candidates = ["flash_attention_2", "sdpa", "eager"] if self.device.type == "cuda" else ["eager"]
+            last_compressor_error = None
+            for attn_impl in compressor_attn_candidates:
+                try:
+                    self.compressor_model = TextProbNet.from_pretrained(
+                        compressor_model_path,
+                        num_pooling_heads=model_config.get("num_pooling_heads", 8),
+                        attn_implementation=attn_impl,
+                    )
+                    print(f"Loaded compressor with attn_implementation={attn_impl}")
+                    break
+                except Exception as exc:
+                    last_compressor_error = exc
+                    print(f"Compressor load failed with attn_implementation={attn_impl}: {exc}")
+
+            if self.compressor_model is None:
+                raise RuntimeError(
+                    f"Failed to load compressor checkpoint from {compressor_model_path}"
+                ) from last_compressor_error
+
             self.compressor_model.to(self.device)
             self.compressor_model.eval()
-            print(f"Compressor model loaded: {self.compressor_model.__class__.__name__}")
+            print(
+                f"Compressor model loaded: {self.compressor_model.__class__.__name__} "
+                f"(variant={getattr(self.compressor_model, 'model_variant', 'legacy')})"
+            )
             
             # Initialize compressor
             self.compressor = QueryAwareCompressor(
@@ -108,22 +141,29 @@ class EndToEndPipeline:
             if self.reader_tokenizer.pad_token is None:
                 self.reader_tokenizer.pad_token = self.reader_tokenizer.eos_token
             
-            torch_dtype = "auto" if use_auto_dtype else torch.bfloat16
-            
-            device_map = "auto" if self.use_multi_gpu else {"": 0}
-            
-            attn_impl = "sdpa" if "gemma" in reader_model_name.lower() else "flash_attention_2"
-            
+            if self.device.type == "cuda":
+                torch_dtype = "auto" if use_auto_dtype else torch.bfloat16
+                device_map = "auto" if self.use_multi_gpu else {"": 0}
+                attn_impl = "sdpa" if "gemma" in reader_model_name.lower() else "flash_attention_2"
+            else:
+                torch_dtype = "auto" if use_auto_dtype else torch.float32
+                device_map = None
+                attn_impl = "eager"
+
+            reader_kwargs = {
+                "torch_dtype": torch_dtype,
+                "trust_remote_code": True,
+                "low_cpu_mem_usage": True,
+                "attn_implementation": attn_impl,
+            }
+            if device_map is not None:
+                reader_kwargs["device_map"] = device_map
+
             self.reader_model = AutoModelForCausalLM.from_pretrained(
                 reader_model_name,
-                torch_dtype=torch_dtype,
-                device_map=device_map,
-                trust_remote_code=True,
-                low_cpu_mem_usage=True,
-                attn_implementation=attn_impl
+                **reader_kwargs,
             )
-            
-            self.reader_model.gradient_checkpointing_enable()
+
             self.reader_model.eval()
             self.use_auto_dtype = use_auto_dtype
             
@@ -232,7 +272,8 @@ class EndToEndPipeline:
         questions_with_k = [(q, self.k) for q in questions]
         
         # Use ProcessPoolExecutor for CPU-bound preprocessing
-        with ProcessPoolExecutor(max_workers=os.cpu_count()-2) as executor:
+        max_workers = max(1, (os.cpu_count() or 2) - 2)
+        with ProcessPoolExecutor(max_workers=max_workers) as executor:
             preprocessed_segments = list(tqdm(
                 executor.map(preprocess_single_question, questions_with_k),
                 total=len(questions),
@@ -243,10 +284,20 @@ class EndToEndPipeline:
 
     def process_batch(self, batch_questions: List[str], batch_segments: List[List[Dict]], batch_ground_truths: List[Any]) -> Tuple[List[str], List[Any], Dict[str, float]]:
         """Process a batch of questions end-to-end with preprocessed segments."""
+        if not (len(batch_questions) == len(batch_segments) == len(batch_ground_truths)):
+            raise ValueError(
+                f"Batch size mismatch: questions={len(batch_questions)}, "
+                f"segments={len(batch_segments)}, ground_truths={len(batch_ground_truths)}"
+            )
+
         # Time compression
         compress_start = time.time()
         compressed_segments_batch = self.compress_contexts(batch_questions, batch_segments)
         compress_time = time.time() - compress_start
+        if len(compressed_segments_batch) != len(batch_questions):
+            raise ValueError(
+                f"Compression output size mismatch: expected {len(batch_questions)}, got {len(compressed_segments_batch)}"
+            )
         
         # Pre-allocate lists for better performance
         total_original_tokens = 0
@@ -276,6 +327,10 @@ class EndToEndPipeline:
         generate_start = time.time()
         predictions = self.generate_answers(prompts)
         generate_time = time.time() - generate_start
+        if len(predictions) != len(batch_questions):
+            raise ValueError(
+                f"Prediction size mismatch: expected {len(batch_questions)}, got {len(predictions)}"
+            )
         
         # Calculate timing info
         batch_size = len(batch_questions)
@@ -284,7 +339,8 @@ class EndToEndPipeline:
             'generate_time_per_question': generate_time / batch_size,
             'total_inference_time_per_question': (compress_time + generate_time) / batch_size,
             'original_tokens': total_original_tokens,
-            'compressed_tokens': total_compressed_tokens
+            'compressed_tokens': total_compressed_tokens,
+            'empty_prediction_count': sum(1 for pred in predictions if not pred.strip()),
         }
         
         return predictions, batch_ground_truths, timing_info
@@ -338,6 +394,10 @@ def main():
     
     # Preprocess all questions once at the beginning
     all_preprocessed_segments = pipeline.preprocess_all_questions(questions)
+    if len(all_preprocessed_segments) != len(questions):
+        raise ValueError(
+            f"Preprocessing output size mismatch: expected {len(questions)}, got {len(all_preprocessed_segments)}"
+        )
     
     # Extract questions and ground truths with list comprehensions (faster)
     all_questions = [item['question'] for item in questions]
@@ -365,6 +425,7 @@ def main():
     # Compression statistics accumulators
     total_original_tokens_all = 0
     total_compressed_tokens_all = 0
+    total_empty_predictions = 0
 
     # Process batches with progress bar
     for i in tqdm(range(0, len(questions), args.batch_size), desc="Processing batches"):
@@ -392,6 +453,18 @@ def main():
         # Accumulate compression statistics
         total_original_tokens_all += timing_info['original_tokens']
         total_compressed_tokens_all += timing_info['compressed_tokens']
+        total_empty_predictions += timing_info['empty_prediction_count']
+
+        if total_count != i + len(batch_questions):
+            raise ValueError(
+                f"Processed-count mismatch after batch starting at index {i}: "
+                f"expected {i + len(batch_questions)}, got {total_count}"
+            )
+
+    if total_count != len(questions):
+        raise ValueError(
+            f"Final processed-count mismatch: expected {len(questions)}, got {total_count}"
+        )
 
     # Calculate final metrics
     final_em = 100.0 * total_em / total_count if total_count > 0 else 0
@@ -418,6 +491,7 @@ def main():
     print(f"Answer Generation Time: {avg_generate_time:.4f} seconds")
     print(f"Total Inference Time: {avg_inference_time:.4f} seconds")
     print(f"Average Compression Rate: {compression_rate:.3f}")
+    print(f"Empty Predictions: {total_empty_predictions}/{total_count}")
     print("="*80)
 
 if __name__ == "__main__":
