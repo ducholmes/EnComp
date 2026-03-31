@@ -128,6 +128,12 @@ def train(args):
     val_data = raw_data[split_idx:]
     print(f"Data split: {len(train_data)} train, {len(val_data)} validation examples.")
 
+    if args.labelf:
+        print("Using label_f for hard+soft labels.")
+        label_tag = "label_f"
+    else:
+        label_tag = "label"
+
     collate_wrapper = functools.partial(
         collate_fn_amortized_sent_imp,
         tokenizer=tokenizer,
@@ -136,7 +142,7 @@ def train(args):
     )
 
     train_dataloader = DataLoader(
-        AmortizedSentImpSet(train_data),
+        AmortizedSentImpSet(train_data, label_tag=label_tag),
         batch_size=args.per_device_batch_size,
         collate_fn=collate_wrapper,
         shuffle=not args.checkvram,
@@ -147,7 +153,7 @@ def train(args):
     val_dataloader = None
     if val_data:
         val_dataloader = DataLoader(
-            AmortizedSentImpSet(val_data),
+            AmortizedSentImpSet(val_data, label_tag=label_tag),
             batch_size=args.per_device_batch_size,
             collate_fn=collate_wrapper,
             shuffle=False,
@@ -353,6 +359,7 @@ if __name__ == "__main__":
     parser.add_argument("--distill_weight", type=float, default=1.0)
     parser.add_argument("--bce_weight", type=float, default=0.75)
     parser.add_argument("--clue_free_calibration_weight", type=float, default=0.25)
+    parser.add_argument("--labelf", action="store_true", help="Train against sentence field 'label_f' instead of 'label'.")
     parser.add_argument("--checkvram", action="store_true")
 
     train(parser.parse_args())

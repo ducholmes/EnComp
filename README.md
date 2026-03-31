@@ -79,3 +79,10 @@ Updated Loss: we included BCE loss in loss_a script.
 To train with Deberta-V3, we need to upgrade SentencePiece, Transformers and Pytorch=2.6. Attn_implement should be 'eager'
 ------------------------------
 If using gemini-2.5 by vertex-ai, we must install gcloud cli and this https://cloud.google.com/vertex-ai/docs/authentication
+
+
+## About training data
+
+`new_train_grouped.json` has 1,757 records still have fewer than 4 sentences and min sentences per record: 1
+
+`new_train_group3.json` has only 18 records have fewer than 4 sentences and min sentences per record: 2

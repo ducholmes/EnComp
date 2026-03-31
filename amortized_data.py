@@ -25,10 +25,13 @@ class AmortizedSentImpSet(Dataset):
         example = self.data[idx]
         sentences_data = example.get("sentences", [])
         sentence_texts = [s_data["sentence"] for s_data in sentences_data]
-        labels = [
-            1 if "yes" in s_data.get(self.label_tag, "").lower() else 0
-            for s_data in sentences_data
-        ]
+        labels = []
+        for sent_idx, s_data in enumerate(sentences_data):
+            if self.label_tag not in s_data:
+                raise KeyError(
+                    f"Missing label field '{self.label_tag}' for example index {idx}, sentence index {sent_idx}."
+                )
+            labels.append(1 if "yes" in s_data[self.label_tag].lower() else 0)
 
         return {
             "example_id": idx,
@@ -352,4 +355,3 @@ def collate_fn_amortized_sent_imp(
     )
 
     return {**student_batch, **teacher_batch}
-
