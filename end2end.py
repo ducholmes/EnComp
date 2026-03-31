@@ -2,8 +2,9 @@ import json
 import argparse
 import os
 import time
+import gc
 import torch
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
 from tqdm import tqdm
 import warnings
 from concurrent.futures import ProcessPoolExecutor
@@ -27,6 +28,77 @@ os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["TOKENIZERS_PARALLELISM"] = "true"
 MAX_OUT_LENGTH = 120
 MAX_IN_LENGTH = 9216
+
+
+def parse_visible_cuda_devices(raw_value: Optional[str]) -> Optional[List[str]]:
+    """Parse CUDA_VISIBLE_DEVICES into normalized entries."""
+    if raw_value is None:
+        return None
+
+    cleaned = raw_value.strip()
+    if cleaned == "" or cleaned == "-1":
+        return []
+
+    return [entry.strip() for entry in cleaned.split(",") if entry.strip()]
+
+
+def get_reader_attn_candidates(reader_model_name: str, device_type: str) -> List[str]:
+    """Return reader attention implementations ordered by preference."""
+    if device_type != "cuda":
+        return ["eager"]
+    if "gemma" in reader_model_name.lower():
+        return ["sdpa", "eager"]
+    return ["flash_attention_2", "sdpa", "eager"]
+
+
+def cleanup_failed_cuda_load():
+    """Free partial CUDA allocations after a failed model load attempt."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def resolve_reader_input_device(model, fallback_device: torch.device) -> torch.device:
+    """Infer the device where generation inputs should be placed."""
+    hf_device_map = getattr(model, "hf_device_map", None)
+    if not hf_device_map:
+        return fallback_device
+
+    preferred_device = None
+    for value in hf_device_map.values():
+        if isinstance(value, int):
+            return torch.device(f"cuda:{value}")
+        if isinstance(value, str):
+            if value.startswith("cuda"):
+                return torch.device(value)
+            if value == "cpu" and preferred_device is None:
+                preferred_device = torch.device("cpu")
+
+    return preferred_device or fallback_device
+
+
+def build_sharded_reader_max_memory(num_gpus: int, reserve_gib: float = 2.0) -> Dict[int, str]:
+    """Leave a little VRAM headroom on each visible GPU for generation cache."""
+    max_memory = {}
+    reserve_bytes = int(reserve_gib * (1024 ** 3))
+
+    for device_idx in range(num_gpus):
+        total_memory = torch.cuda.get_device_properties(device_idx).total_memory
+        usable_memory = max(1024 ** 3, total_memory - reserve_bytes)
+        max_memory[device_idx] = f"{usable_memory // (1024 ** 2)}MiB"
+
+    return max_memory
+
+
+def select_best_single_reader_gpu(num_gpus: int) -> int:
+    """Pick the visible GPU with the most VRAM for single-GPU reader loading."""
+    if num_gpus <= 0:
+        raise ValueError("No visible CUDA devices available")
+
+    return max(
+        range(num_gpus),
+        key=lambda device_idx: torch.cuda.get_device_properties(device_idx).total_memory,
+    )
 
 # Load spaCy model for sentence segmentation - optimize with disabled components
 SPACY_EXCLUDE = ['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec', 'attribute_ruler']
@@ -55,15 +127,33 @@ class EndToEndPipeline:
         self.use_api = api_model is not None
         self.api_model = api_model
         self.use_raw = use_raw  # Skip compression if True
+        self.cuda_visible_devices_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+        self.cuda_visible_devices = parse_visible_cuda_devices(self.cuda_visible_devices_raw)
         
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
         self.use_multi_gpu = self.num_gpus > 1 and self.device.type == "cuda"
+        self.reader_load_mode = "single"
+        self.reader_input_device = self.device
+        self.reader_single_gpu_index = 0
+
+        if self.cuda_visible_devices is not None and self.device.type == "cuda":
+            expected_visible_count = len(self.cuda_visible_devices)
+            if expected_visible_count != self.num_gpus:
+                raise RuntimeError(
+                    "CUDA visibility mismatch detected. "
+                    f"CUDA_VISIBLE_DEVICES='{self.cuda_visible_devices_raw}', "
+                    f"parsed_count={expected_visible_count}, torch_detected={self.num_gpus}. "
+                    "Set CUDA_VISIBLE_DEVICES before launching Python."
+                )
         
         if not self.use_api:
             print(f"Using device: {self.device}")
+            if self.cuda_visible_devices is not None:
+                print(f"CUDA_VISIBLE_DEVICES={self.cuda_visible_devices_raw}")
+            print(f"Visible CUDA device count: {self.num_gpus}")
             if self.use_multi_gpu:
-                print(f"Multi-GPU setup detected: {self.num_gpus} GPUs available")
+                print(f"Multiple visible GPUs detected: {self.num_gpus}")
             print(f"Reader batch size: {self.reader_batch_size}")
         else:
             print(f"Using Vertex AI API with model: {self.api_model}")
@@ -140,40 +230,106 @@ class EndToEndPipeline:
             
             if self.reader_tokenizer.pad_token is None:
                 self.reader_tokenizer.pad_token = self.reader_tokenizer.eos_token
-            
+            self.use_auto_dtype = use_auto_dtype
             if self.device.type == "cuda":
                 torch_dtype = "auto" if use_auto_dtype else torch.bfloat16
-                device_map = "auto" if self.use_multi_gpu else {"": 0}
-                attn_impl = "sdpa" if "gemma" in reader_model_name.lower() else "flash_attention_2"
             else:
                 torch_dtype = "auto" if use_auto_dtype else torch.float32
-                device_map = None
-                attn_impl = "eager"
 
-            reader_kwargs = {
-                "torch_dtype": torch_dtype,
-                "trust_remote_code": True,
-                "low_cpu_mem_usage": True,
-                "attn_implementation": attn_impl,
-            }
-            if device_map is not None:
-                reader_kwargs["device_map"] = device_map
-
-            self.reader_model = AutoModelForCausalLM.from_pretrained(
-                reader_model_name,
-                **reader_kwargs,
-            )
-
-            self.reader_model.eval()
-            self.use_auto_dtype = use_auto_dtype
-            
-            print(f"Reader model loaded successfully with attention implementation: {attn_impl}")
-            if torch.cuda.is_available():
+            load_plan = []
+            if self.device.type == "cuda":
+                self.reader_single_gpu_index = select_best_single_reader_gpu(self.num_gpus)
+                load_plan.append({
+                    "mode": "single",
+                    "device_map": {"": self.reader_single_gpu_index},
+                    "max_memory": None,
+                    "description": f"single visible GPU (cuda:{self.reader_single_gpu_index})",
+                })
                 if self.use_multi_gpu:
+                    load_plan.append({
+                        "mode": "sharded",
+                        "device_map": "auto",
+                        "max_memory": build_sharded_reader_max_memory(self.num_gpus),
+                        "description": "shard across visible GPUs",
+                    })
+            else:
+                load_plan.append({
+                    "mode": "cpu",
+                    "device_map": None,
+                    "max_memory": None,
+                    "description": "CPU",
+                })
+
+            self.reader_model = None
+            last_reader_error = None
+            for load_attempt in load_plan:
+                print(f"Trying reader placement: {load_attempt['description']}")
+                for attn_impl in get_reader_attn_candidates(reader_model_name, self.device.type):
+                    reader_kwargs = {
+                        "torch_dtype": torch_dtype,
+                        "trust_remote_code": True,
+                        "low_cpu_mem_usage": True,
+                        "attn_implementation": attn_impl,
+                    }
+                    if load_attempt["device_map"] is not None:
+                        reader_kwargs["device_map"] = load_attempt["device_map"]
+                    if load_attempt["max_memory"] is not None:
+                        reader_kwargs["max_memory"] = load_attempt["max_memory"]
+
+                    try:
+                        self.reader_model = AutoModelForCausalLM.from_pretrained(
+                            reader_model_name,
+                            **reader_kwargs,
+                        )
+                        self.reader_model.eval()
+                        self.reader_load_mode = load_attempt["mode"]
+                        self.reader_input_device = resolve_reader_input_device(
+                            self.reader_model,
+                            (
+                                torch.device(f"cuda:{self.reader_single_gpu_index}")
+                                if self.device.type == "cuda"
+                                else self.device
+                            ),
+                        )
+                        print(
+                            f"Reader model loaded successfully with attention implementation: {attn_impl} "
+                            f"(mode={self.reader_load_mode})"
+                        )
+                        break
+                    except Exception as exc:
+                        last_reader_error = exc
+                        print(
+                            f"Reader load failed for placement={load_attempt['mode']} "
+                            f"attn_implementation={attn_impl}: {exc}"
+                        )
+                        cleanup_failed_cuda_load()
+
+                if self.reader_model is not None:
+                    break
+
+            if self.reader_model is None:
+                raise RuntimeError(
+                    f"Failed to load reader model from {reader_model_name} using the visible device set"
+                ) from last_reader_error
+
+            if torch.cuda.is_available():
+                if self.reader_load_mode == "sharded":
                     for i in range(self.num_gpus):
                         print(f"GPU {i} Memory allocated: {torch.cuda.memory_allocated(i) / 1024**3:.2f} GB")
                 else:
-                    print(f"GPU Memory allocated: {torch.cuda.memory_allocated() / 1024**3:.2f} GB")
+                    selected_visible = (
+                        self.cuda_visible_devices[self.reader_single_gpu_index]
+                        if self.cuda_visible_devices
+                        else str(self.reader_single_gpu_index)
+                    )
+                    print(
+                        f"Reader placed on visible GPU index {self.reader_single_gpu_index} "
+                        f"(physical device {selected_visible})"
+                    )
+                    print(
+                        f"GPU Memory allocated: "
+                        f"{torch.cuda.memory_allocated(self.reader_single_gpu_index) / 1024**3:.2f} GB"
+                    )
         else:
             # Set placeholders for API mode
             self.reader_tokenizer = None
@@ -232,7 +388,7 @@ class EndToEndPipeline:
                 add_special_tokens=False
             )
             
-            inputs = inputs.to(self.device)
+            inputs = inputs.to(self.reader_input_device)
             
             generate_kwargs = {
                 "max_new_tokens": MAX_OUT_LENGTH,
@@ -245,7 +401,7 @@ class EndToEndPipeline:
             
             with torch.no_grad():
                 if not self.use_auto_dtype and torch.cuda.is_available():
-                    with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
+                    with torch.autocast(device_type=self.reader_input_device.type, dtype=torch.bfloat16):
                         outputs = self.reader_model.generate(**inputs, **generate_kwargs)
                 else:
                     outputs = self.reader_model.generate(**inputs, **generate_kwargs)
@@ -258,10 +414,6 @@ class EndToEndPipeline:
             
             all_responses.extend(batch_responses)
             
-            # Clear cache after each batch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        
         return all_responses
 
     def preprocess_all_questions(self, questions: List[Dict]) -> List[List[Dict]]:
