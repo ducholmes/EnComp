@@ -32,9 +32,9 @@ python train_m3_amortized.py data.json --saved_models saved_amortized
 Training still builds explicit leave-one-out teacher targets inside each batch, but the student model only encodes the full chunk once per example. The loss combines:
 
 - Smooth L1 distillation onto teacher deltas,
-- margin-based ranking between critical and non-critical sentences,
+- pairwise ranking between critical and non-critical sentence deltas,
 - document-level BCE calibration,
-- clue-free chunk calibration to keep no-answer chunks near zero sentence contribution.
+- zero-anchoring for non-critical sentences and clue-free chunks so their deltas stay near zero.
 
 I have a problem that can formulate by math.
 
@@ -58,7 +58,7 @@ For the case L(s_i) != L(s_j) then the gap of p(q|full \ s_i) and p(q|full \ s_j
 
 
 
-I had a suggestion that I should try margin ranking loss as below:
+The revised amortized loss uses the same delta definition:
 
 Like calculate the delta:
 
@@ -66,13 +66,18 @@ Like calculate the delta:
 
 Then:
 
-L_rank=i∈C∑​j∈N∑​max(0,m1​−(Δi​−Δj​))
+L_distill = SmoothL1(Δ_pred, Δ_teacher) on teacher-supervised removals
 
-and L_crit=i∈C∑​max(0,m2​−Δi​)
+L_rank = i∈C∑ j∈N∑ max(0, m_rank − (Δi − Δj))
 
-and L_noncrit=j∈N∑​max(0,Δj​+m3​)
+L_zero = {
+  j∈N∑ SmoothL1(Δj, 0) for answerable chunks
+  i∑ SmoothL1(Δi, 0) for clue-free chunks
+}
 
-So, the total loss: L=αLrank+βLcrit​+γLnoncrit​
+L_doc = BCE(p(q|full), 1[chunk has any critical sentence])
+
+So, the total loss is a weighted sum of distillation, ranking, zero-anchoring, and document BCE.
 
 Updated Loss: we included BCE loss in loss_a script.
 --------------------------------------------------

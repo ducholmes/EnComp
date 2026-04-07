@@ -194,15 +194,11 @@ def train(args):
     model.to(device)
 
     loss_criterion = AmortizedSentenceImportanceLoss(
-        m1=args.margin_m1,
-        m2=args.margin_m2,
-        m3=args.margin_m3,
-        alpha=args.alpha,
-        beta=args.beta,
-        gamma=args.gamma,
+        rank_margin=args.rank_margin,
+        rank_weight=args.rank_weight,
+        zero_anchor_weight=args.zero_anchor_weight,
         distill_weight=args.distill_weight,
         bce_weight=args.bce_weight,
-        clue_free_calibration_weight=args.clue_free_calibration_weight,
         reduction="mean",
     )
 
@@ -350,15 +346,11 @@ if __name__ == "__main__":
     parser.add_argument("--warmup_steps", type=int, default=100, help="Linear warmup steps.")
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
     parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
-    parser.add_argument("--margin_m1", type=float, default=0.35)
-    parser.add_argument("--margin_m2", type=float, default=0.25)
-    parser.add_argument("--margin_m3", type=float, default=0.06)
-    parser.add_argument("--alpha", type=float, default=1.5)
-    parser.add_argument("--beta", type=float, default=2.0)
-    parser.add_argument("--gamma", type=float, default=1.0)
+    parser.add_argument("--rank_margin", type=float, default=0.35, help="Margin between critical and non-critical sentence deltas.")
+    parser.add_argument("--rank_weight", type=float, default=1.5, help="Weight for pairwise ranking between critical and non-critical deltas.")
+    parser.add_argument("--zero_anchor_weight", type=float, default=1.0, help="Weight for pulling non-critical or clue-free sentence deltas toward zero.")
     parser.add_argument("--distill_weight", type=float, default=1.0)
     parser.add_argument("--bce_weight", type=float, default=0.75)
-    parser.add_argument("--clue_free_calibration_weight", type=float, default=0.25)
     parser.add_argument("--labelf", action="store_true", help="Train against sentence field 'label_f' instead of 'label'.")
     parser.add_argument("--checkvram", action="store_true")
 

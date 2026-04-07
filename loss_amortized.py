@@ -8,30 +8,22 @@ import torch.nn.functional as F
 class AmortizedSentenceImportanceLoss(nn.Module):
     def __init__(
         self,
-        m1: float = 0.3,
-        m2: float = 0.2,
-        m3: float = 0.06,
-        alpha: float = 1.5,
-        beta: float = 2.0,
-        gamma: float = 0.4,
+        rank_margin: float = 0.35,
+        rank_weight: float = 1.5,
+        zero_anchor_weight: float = 1.0,
         distill_weight: float = 1.0,
         bce_weight: float = 0.75,
-        clue_free_calibration_weight: float = 0.25,
         reduction: str = "mean",
     ):
         super().__init__()
         if reduction not in {"mean", "sum", "none"}:
             raise ValueError(f"Invalid reduction type: {reduction}")
 
-        self.m1 = m1
-        self.m2 = m2
-        self.m3 = m3
-        self.alpha = alpha
-        self.beta = beta
-        self.gamma = gamma
+        self.rank_margin = rank_margin
+        self.rank_weight = rank_weight
+        self.zero_anchor_weight = zero_anchor_weight
         self.distill_weight = distill_weight
         self.bce_weight = bce_weight
-        self.clue_free_calibration_weight = clue_free_calibration_weight
         self.reduction = reduction
         self.register_buffer("doc_pos_weight", torch.tensor([6.0], dtype=torch.float32))
 
@@ -40,6 +32,13 @@ class AmortizedSentenceImportanceLoss(nn.Module):
             logits,
             targets,
             pos_weight=self.doc_pos_weight.to(logits.device),
+            reduction="mean",
+        )
+
+    def _zero_anchor(self, deltas: torch.Tensor) -> torch.Tensor:
+        return F.smooth_l1_loss(
+            deltas,
+            torch.zeros_like(deltas),
             reduction="mean",
         )
 
@@ -113,8 +112,8 @@ class AmortizedSentenceImportanceLoss(nn.Module):
             )
 
             supervision_mask = supervision_mask & valid_mask
-            crit_mask = supervision_mask & (labels == 1)
-            noncrit_mask = supervision_mask & (labels == 0)
+            crit_mask = valid_mask & (labels == 1)
+            noncrit_mask = valid_mask & (labels == 0)
 
             doc_bce = self._doc_bce(pred_chunk_logit, doc_target)
 
@@ -127,30 +126,20 @@ class AmortizedSentenceImportanceLoss(nn.Module):
                 )
 
             rank_loss = torch.tensor(0.0, device=device)
-            crit_margin_loss = torch.tensor(0.0, device=device)
-            noncrit_margin_loss = torch.tensor(0.0, device=device)
-
             if crit_mask.any() and noncrit_mask.any():
                 diffs = pred_deltas[crit_mask].unsqueeze(1) - pred_deltas[noncrit_mask].unsqueeze(0)
-                rank_loss = torch.relu(self.m1 - diffs).mean()
+                rank_loss = torch.relu(self.rank_margin - diffs).mean()
 
-            if crit_mask.any():
-                crit_margin_loss = torch.relu(self.m2 - pred_deltas[crit_mask]).mean()
-
-            if noncrit_mask.any():
-                noncrit_margin_loss = torch.relu(pred_deltas[noncrit_mask] + self.m3).mean()
-
-            clue_free_calibration = torch.tensor(0.0, device=device)
-            if doc_target.item() == 0.0 and valid_mask.any():
-                clue_free_calibration = torch.relu(torch.abs(pred_deltas[valid_mask]) - self.m3).mean()
+            zero_anchor_mask = valid_mask if doc_target.item() == 0.0 else noncrit_mask
+            zero_anchor_loss = torch.tensor(0.0, device=device)
+            if zero_anchor_mask.any():
+                zero_anchor_loss = self._zero_anchor(pred_deltas[zero_anchor_mask])
 
             example_loss = (
                 self.distill_weight * distill_loss
-                + self.alpha * rank_loss
-                + self.beta * crit_margin_loss
-                + self.gamma * noncrit_margin_loss
+                + self.rank_weight * rank_loss
+                + self.zero_anchor_weight * zero_anchor_loss
                 + self.bce_weight * doc_bce
-                + self.clue_free_calibration_weight * clue_free_calibration
             )
             per_example_losses.append(example_loss)
 
@@ -163,4 +152,3 @@ class AmortizedSentenceImportanceLoss(nn.Module):
         if self.reduction == "sum":
             return losses.sum()
         return losses
-
