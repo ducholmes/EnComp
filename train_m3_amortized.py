@@ -707,19 +707,18 @@ if __name__ == "__main__":
     parser.add_argument("--zero_anchor_weight", type=float, default=1.0, help="Weight for pulling non-critical or clue-free sentence deltas toward zero.")
     parser.add_argument("--distill_weight", type=float, default=1.0)
     parser.add_argument("--bce_weight", type=float, default=0.6)
-    parser.add_argument("--val_max_seq_length", type=int, default=2048, help="Sequence length for compressor-style validation; should match deployment compression.")
-    parser.add_argument("--val_t_doc", type=float, default=0.12, help="Document threshold used for compressor-style validation.")
-    parser.add_argument("--val_min_delta", type=float, default=0.01, help="Minimum delta threshold used for compressor-style validation.")
+    parser.add_argument("--val_max_seq_length", type=int, default=3072)
+    parser.add_argument("--val_t_doc", type=float, default=0.1)
+    parser.add_argument("--val_min_delta", type=float, default=0.01)
     parser.add_argument(
         "--val_hard_gate",
         nargs="?",
         const=True,
         default=True,
-        type=parse_optional_bool,
-        help="Use the same hard-gate document filter during validation as deployment. Defaults to on.",
+        type=parse_optional_bool
     )
-    parser.add_argument("--top_k_checkpoints", type=int, default=3, help="Number of highest-ranked checkpoints to keep.")
-    parser.add_argument("--labelf", action="store_true", help="Train against sentence field 'label_f' instead of 'label'.")
+    parser.add_argument("--top_k_checkpoints", type=int, default=3)
+    parser.add_argument("--labelf", action="store_true")
     parser.add_argument("--checkvram", action="store_true")
 
     train(parser.parse_args())
