@@ -140,6 +140,7 @@ class TextProbNet(nn.Module):
         model_variant="legacy",
         attn_implementation=None,
         gradient_checkpointing=False,
+        torch_dtype=None,
         **kwargs
     ):
         super().__init__()
@@ -172,6 +173,10 @@ class TextProbNet(nn.Module):
             warnings.warn(
                 f"Unsupported attn_implementation: '{attn_implementation}'. Ignoring."
             )
+
+        if torch_dtype is not None:
+            print(f"Loading model weights with dtype={torch_dtype}")
+            model_args["dtype"] = torch_dtype
 
         try:
             self.bert = AutoModel.from_pretrained(model_name, **model_args)
