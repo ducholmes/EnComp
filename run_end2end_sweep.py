@@ -1,15 +1,28 @@
 #!/usr/bin/env python3
-"""Run end2end.py over a small parameter sweep and store all outputs in one file."""
+"""Run end2end.py over a small parameter sweep and store final metrics in one file."""
 
 import argparse
 import itertools
+import re
 import shlex
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import List
+from typing import Dict, List
+
+
+METRIC_PATTERNS = {
+    "total_questions": re.compile(r"^Total Questions:\s*(\d+)\s*$"),
+    "exact_match_pct": re.compile(r"^Exact Match:\s*([0-9]+(?:\.[0-9]+)?)%\s*$"),
+    "f1_pct": re.compile(r"^F1 Score:\s*([0-9]+(?:\.[0-9]+)?)%\s*$"),
+    "compress_sec": re.compile(r"^Compression Time:\s*([0-9]+(?:\.[0-9]+)?)\s*seconds\s*$"),
+    "generate_sec": re.compile(r"^Answer Generation Time:\s*([0-9]+(?:\.[0-9]+)?)\s*seconds\s*$"),
+    "inference_sec": re.compile(r"^Total Inference Time:\s*([0-9]+(?:\.[0-9]+)?)\s*seconds\s*$"),
+    "compression_rate": re.compile(r"^Average Compression Rate:\s*([0-9]+(?:\.[0-9]+)?)\s*$"),
+    "empty_predictions": re.compile(r"^Empty Predictions:\s*(\d+)/(\d+)\s*$"),
+}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -50,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output",
         default="end2end_sweep_results.txt",
-        help="Single output file that stores logs for all runs.",
+        help="Single output file that stores one final-results row per run.",
     )
     parser.add_argument(
         "--end2end-script",
@@ -78,9 +91,20 @@ def shell_join(parts: List[str]) -> str:
     return " ".join(shlex.quote(p) for p in parts)
 
 
-def run_and_log(cmd: List[str], log_file) -> tuple[int, float]:
-    log_file.write(f"$ {shell_join(cmd)}\n")
-    log_file.flush()
+def _parse_metric_line(metrics: Dict[str, str], line: str) -> None:
+    stripped = line.strip()
+    for key, pattern in METRIC_PATTERNS.items():
+        match = pattern.match(stripped)
+        if not match:
+            continue
+        if key == "empty_predictions":
+            metrics[key] = f"{match.group(1)}/{match.group(2)}"
+        else:
+            metrics[key] = match.group(1)
+
+
+def run_and_extract_final_metrics(cmd: List[str]) -> tuple[int, float, Dict[str, str]]:
+    print(f"$ {shell_join(cmd)}")
 
     start = time.time()
     process = subprocess.Popen(
@@ -91,16 +115,19 @@ def run_and_log(cmd: List[str], log_file) -> tuple[int, float]:
         bufsize=1,
     )
 
+    metrics: Dict[str, str] = {}
+    seen_final_header = False
     assert process.stdout is not None
     for line in process.stdout:
         print(line, end="")
-        log_file.write(line)
+        if "FINAL EVALUATION RESULTS" in line:
+            seen_final_header = True
+        if seen_final_header:
+            _parse_metric_line(metrics, line)
 
     return_code = process.wait()
     duration_sec = time.time() - start
-    log_file.write(f"\n[exit_code={return_code}] [duration_sec={duration_sec:.2f}]\n")
-    log_file.flush()
-    return return_code, duration_sec
+    return return_code, duration_sec, metrics
 
 
 def main() -> None:
@@ -133,22 +160,31 @@ def main() -> None:
     success_count = 0
     fail_count = 0
 
-    with output_path.open("w", encoding="utf-8") as log_file:
-        log_file.write("# end2end.py sweep results\n")
-        log_file.write(f"timestamp={timestamp}\n")
-        log_file.write(f"compressor_model_path={compressor_path}\n")
-        log_file.write(f"inputs={[str(p) for p in input_paths]}\n")
-        log_file.write(f"batch_sizes={args.batch_sizes}\n")
-        log_file.write(f"t_docs={args.t_docs}\n")
-        log_file.write(f"num_runs={len(sweep_runs)}\n\n")
+    with output_path.open("w", encoding="utf-8") as out_file:
+        out_file.write(f"# invoked_cli\t{shell_join(sys.argv)}\n")
+        out_file.write(f"# python\t{args.python}\n")
+        out_file.write(f"# end2end_script\t{end2end_path}\n")
+        out_file.write(f"# timestamp\t{timestamp}\n")
+        out_file.write(f"# compressor_model_path\t{compressor_path}\n")
+        out_file.write(f"# reader_model_name\t{args.reader_model_name}\n")
+        out_file.write(f"# k\t{args.k}\n")
+        out_file.write(f"# min_delta\t{args.min_delta}\n")
+        out_file.write(f"# auto_dtype\t{args.auto_dtype}\n")
+        out_file.write(f"# api\t{args.api}\n")
+        out_file.write(f"# raw\t{args.raw}\n")
+        out_file.write(
+            "run_id\tinput\tbatch_size\treader_batch_size\tt_doc\texit_code\truntime_sec"
+            "\ttotal_questions\texact_match_pct\tf1_pct\tcompress_sec\tgenerate_sec"
+            "\tinference_sec\tcompression_rate\tempty_predictions\n"
+        )
 
         for run_idx, (input_path, batch_size, t_doc) in enumerate(sweep_runs, start=1):
-            log_file.write("=" * 100 + "\n")
-            log_file.write(
+            print("=" * 80)
+            print(
                 f"RUN {run_idx}/{len(sweep_runs)} | input={input_path} | "
-                f"batch_size={batch_size} | reader_batch_size={batch_size} | t_doc={t_doc}\n"
+                f"batch_size={batch_size} | reader_batch_size={batch_size} | t_doc={t_doc}"
             )
-            log_file.write("=" * 100 + "\n")
+            print("=" * 80)
 
             cmd = [
                 args.python,
@@ -178,17 +214,34 @@ def main() -> None:
             if args.raw:
                 cmd.append("--raw")
 
-            return_code, _ = run_and_log(cmd, log_file)
+            return_code, duration_sec, metrics = run_and_extract_final_metrics(cmd)
             if return_code == 0:
                 success_count += 1
             else:
                 fail_count += 1
 
-            log_file.write("\n")
+            row = [
+                str(run_idx),
+                str(input_path),
+                str(batch_size),
+                str(batch_size),
+                str(t_doc),
+                str(return_code),
+                f"{duration_sec:.2f}",
+                metrics.get("total_questions", "NA"),
+                metrics.get("exact_match_pct", "NA"),
+                metrics.get("f1_pct", "NA"),
+                metrics.get("compress_sec", "NA"),
+                metrics.get("generate_sec", "NA"),
+                metrics.get("inference_sec", "NA"),
+                metrics.get("compression_rate", "NA"),
+                metrics.get("empty_predictions", "NA"),
+            ]
+            out_file.write("\t".join(row) + "\n")
+            out_file.flush()
 
-        log_file.write("#" * 100 + "\n")
-        log_file.write(
-            f"SUMMARY: total_runs={len(sweep_runs)} success={success_count} failed={fail_count}\n"
+        out_file.write(
+            f"# summary\ttotal_runs={len(sweep_runs)}\tsuccess={success_count}\tfailed={fail_count}\n"
         )
 
     print("-" * 80)
