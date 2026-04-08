@@ -3,6 +3,7 @@
 
 import argparse
 import itertools
+import os
 import re
 import shlex
 import subprocess
@@ -107,12 +108,17 @@ def run_and_extract_final_metrics(cmd: List[str]) -> tuple[int, float, Dict[str,
     print(f"$ {shell_join(cmd)}")
 
     start = time.time()
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+
+    # Keep child stderr attached to the terminal so tqdm can redraw in place.
     process = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=None,
         text=True,
         bufsize=1,
+        env=env,
     )
 
     metrics: Dict[str, str] = {}
