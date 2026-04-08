@@ -26,7 +26,7 @@ from utils import (
 warnings.filterwarnings("ignore")
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["TOKENIZERS_PARALLELISM"] = "true"
-MAX_OUT_LENGTH = 120
+MAX_OUT_LENGTH = 256
 MAX_IN_LENGTH = 9216
 
 
