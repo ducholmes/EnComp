@@ -303,6 +303,7 @@ def run_enhanced_inference(
                     "question": data_example["question"],
                     "full_context": data_example["full_context"],
                     "sentence_texts": [s_data["sentence"] for s_data in sentences_data],
+                    "sentence_count": len(sentences_data),
                     "labels": [
                         1 if "yes" in s_data.get("label", "").lower() else 0
                         for s_data in sentences_data

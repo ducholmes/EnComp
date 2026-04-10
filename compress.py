@@ -105,6 +105,7 @@ class QueryAwareCompressor:
                             "question": question,
                             "full_context": paragraph_text,
                             "sentence_texts": sentences,
+                            "sentence_count": len(sentences),
                             "labels": [0] * len(sentences),
                         }
                     )

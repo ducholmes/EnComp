@@ -125,6 +125,33 @@ def _extract_offsets(batch_encoding) -> List[Tuple[int, int]]:
     return batch_encoding.encodings[0].offsets
 
 
+def resolve_sentence_count(example: Dict[str, Any]) -> int:
+    sentence_texts = example.get("sentence_texts")
+    labels = example.get("labels")
+
+    if sentence_texts is None:
+        raise KeyError("Missing required field 'sentence_texts' in amortized example.")
+    if labels is None:
+        raise KeyError("Missing required field 'labels' in amortized example.")
+
+    inferred_count = len(sentence_texts)
+    label_count = len(labels)
+    if label_count != inferred_count:
+        raise ValueError(
+            "Mismatch between amortized example sentence fields: "
+            f"len(sentence_texts)={inferred_count}, len(labels)={label_count}."
+        )
+
+    sentence_count = example.get("sentence_count", inferred_count)
+    if sentence_count != inferred_count:
+        raise ValueError(
+            "Invalid amortized example sentence_count: "
+            f"sentence_count={sentence_count}, len(sentence_texts)={inferred_count}."
+        )
+
+    return inferred_count
+
+
 def tokenize_amortized_example(
     question: str,
     full_context: str,
@@ -205,6 +232,7 @@ def build_amortized_student_batch(
     use_token_type_ids = False
 
     for example in batch_of_examples:
+        sentence_count = resolve_sentence_count(example)
         tokenized = tokenize_amortized_example(
             question=example["question"],
             full_context=example["full_context"],
@@ -218,7 +246,7 @@ def build_amortized_student_batch(
         tokenized_examples.append(
             {
                 "example_id": example["example_id"],
-                "sentence_count": example["sentence_count"],
+                "sentence_count": sentence_count,
                 "labels": labels_tensor,
                 "doc_label": float(any(example["labels"])),
                 "sentence_exists_mask": sentence_exists_mask,
