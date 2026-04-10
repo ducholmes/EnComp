@@ -38,6 +38,7 @@ class AmortizedSentImpSet(Dataset):
             "question": example["question"],
             "full_context": example["full_context"],
             "sentence_texts": sentence_texts,
+            "sentence_count": len(sentence_texts),
             "labels": labels,
         }
 
@@ -195,6 +196,7 @@ def build_amortized_student_batch(
             "sentence_labels": torch.empty(0, dtype=torch.long),
             "doc_labels": torch.empty(0, dtype=torch.float32),
             "example_ids": torch.empty(0, dtype=torch.long),
+            "sentence_counts": torch.empty(0, dtype=torch.long),
         }
 
     tokenized_examples = []
@@ -216,6 +218,7 @@ def build_amortized_student_batch(
         tokenized_examples.append(
             {
                 "example_id": example["example_id"],
+                "sentence_count": example["sentence_count"],
                 "labels": labels_tensor,
                 "doc_label": float(any(example["labels"])),
                 "sentence_exists_mask": sentence_exists_mask,
@@ -236,6 +239,7 @@ def build_amortized_student_batch(
     sentence_labels = torch.full((batch_size, max_sentences), -100, dtype=torch.long)
     doc_labels = torch.zeros(batch_size, dtype=torch.float32)
     example_ids = torch.zeros(batch_size, dtype=torch.long)
+    sentence_counts = torch.zeros(batch_size, dtype=torch.long)
 
     token_type_ids = None
     if use_token_type_ids:
@@ -252,6 +256,7 @@ def build_amortized_student_batch(
         sentence_labels[row_idx, :n_sentences] = example["labels"]
         doc_labels[row_idx] = example["doc_label"]
         example_ids[row_idx] = example["example_id"]
+        sentence_counts[row_idx] = example["sentence_count"]
 
         if token_type_ids is not None and example["token_type_ids"] is not None:
             token_type_ids[row_idx, :seq_len] = example["token_type_ids"]
@@ -264,6 +269,7 @@ def build_amortized_student_batch(
         "sentence_labels": sentence_labels,
         "doc_labels": doc_labels,
         "example_ids": example_ids,
+        "sentence_counts": sentence_counts,
     }
     if token_type_ids is not None:
         batch["token_type_ids"] = token_type_ids

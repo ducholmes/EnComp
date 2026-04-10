@@ -26,6 +26,14 @@ from model3 import TextProbNet
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 torch.set_float32_matmul_precision("medium")
 
+SENTENCE_BUCKET_ORDER = ("under_3", "3_8", "9_15", "16_plus")
+SENTENCE_BUCKET_WEIGHTS = {
+    "under_3": 1.0,
+    "3_8": 1.0,
+    "9_15": 1.8,
+    "16_plus": 1.2,
+}
+
 
 def resolve_amp_dtype(device, amp_dtype_name):
     if device.type != "cuda" or amp_dtype_name == "none":
@@ -33,7 +41,6 @@ def resolve_amp_dtype(device, amp_dtype_name):
 
     if amp_dtype_name == "auto":
         return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-
     if amp_dtype_name == "bfloat16":
         return torch.bfloat16
     if amp_dtype_name == "float16":
@@ -43,18 +50,52 @@ def resolve_amp_dtype(device, amp_dtype_name):
 
 
 def parse_optional_bool(value):
-    if value is None:
-        return True
+    if value is None or isinstance(value, bool):
+        return True if value is None else value
+    return value.strip().lower() not in {"0", "false", "no", "off"}
 
-    normalized = value.strip().lower()
-    if normalized in {"1", "true", "t", "yes", "y", "on"}:
-        return True
-    if normalized in {"0", "false", "f", "no", "n", "off"}:
-        return False
 
-    raise argparse.ArgumentTypeError(
-        f"Expected a boolean value for this flag, got '{value}'."
-    )
+def get_sentence_bucket(sentence_count):
+    if sentence_count < 3:
+        return "under_3"
+    if sentence_count <= 8:
+        return "3_8"
+    if sentence_count <= 15:
+        return "9_15"
+    return "16_plus"
+
+
+def build_sentence_bucket_weights():
+    for bucket_name, weight in SENTENCE_BUCKET_WEIGHTS.items():
+        if weight <= 0:
+            raise ValueError(f"Bucket weight for {bucket_name} must be > 0, got {weight}.")
+    return dict(SENTENCE_BUCKET_WEIGHTS)
+
+
+def summarize_sentence_buckets(data):
+    bucket_counts = {bucket_name: 0 for bucket_name in SENTENCE_BUCKET_ORDER}
+    for example in data:
+        bucket_counts[get_sentence_bucket(len(example.get("sentences", [])))] += 1
+    return bucket_counts
+
+
+def format_sentence_bucket_stats(bucket_counts):
+    total = sum(bucket_counts.values())
+    parts = []
+    for bucket_name in SENTENCE_BUCKET_ORDER:
+        count = bucket_counts[bucket_name]
+        share = (100.0 * count / total) if total > 0 else 0.0
+        parts.append(f"{bucket_name}={count} ({share:.1f}%)")
+    return ", ".join(parts)
+
+
+def format_sentence_bucket_weights(bucket_weights):
+    return ", ".join(f"{bucket_name}={bucket_weights[bucket_name]:.2f}" for bucket_name in SENTENCE_BUCKET_ORDER)
+
+
+def resolve_example_weights(sentence_counts, bucket_weights, device):
+    weights = [bucket_weights[get_sentence_bucket(int(sentence_count))] for sentence_count in sentence_counts.tolist()]
+    return torch.tensor(weights, dtype=torch.float32, device=device)
 
 
 def get_autocast_context(device, amp_dtype):
@@ -141,7 +182,7 @@ def run_teacher_forward(model, batch, device, amp_dtype=None):
     return teacher_scores.float()
 
 
-def compute_amortized_loss(model, batch, loss_criterion, device, amp_dtype=None):
+def compute_amortized_loss(model, batch, loss_criterion, device, amp_dtype=None, sentence_bucket_weights=None):
     teacher_scores = run_teacher_forward(model, batch, device, amp_dtype=amp_dtype)
 
     with get_autocast_context(device, amp_dtype):
@@ -151,6 +192,9 @@ def compute_amortized_loss(model, batch, loss_criterion, device, amp_dtype=None)
             sentence_token_mask=batch["sentence_token_mask"].to(device, non_blocking=True),
         )
     student_outputs = _prepare_student_outputs_for_loss(student_outputs)
+    example_weights = None
+    if sentence_bucket_weights is not None:
+        example_weights = resolve_example_weights(batch["sentence_counts"], sentence_bucket_weights, device)
 
     loss = loss_criterion(
         student_chunk_logits=student_outputs["chunk_logits"],
@@ -162,6 +206,7 @@ def compute_amortized_loss(model, batch, loss_criterion, device, amp_dtype=None)
         teacher_scores=teacher_scores.detach(),
         teacher_origin_ids=batch["teacher_origin_ids"],
         teacher_context_indices=batch["teacher_context_indices"],
+        example_weights=example_weights,
     )
 
     return loss
@@ -424,18 +469,17 @@ def train(args):
     with open(args.data_path, "r", encoding="utf-8") as f:
         raw_data = json.load(f)
 
-    if args.checkvram:
-        print("Sorting data by context length (longest first)...")
-        raw_data.sort(key=lambda x: len(x.get("full_context", "")), reverse=True)
-    else:
-        split_rng = random.Random(args.split_seed)
-        split_rng.shuffle(raw_data)
-        print(f"Shuffled data before split with seed={args.split_seed}.")
+    split_rng = random.Random(args.split_seed)
+    split_rng.shuffle(raw_data)
+    print(f"Shuffled data before split with seed={args.split_seed}.")
 
     split_idx = int(len(raw_data) * 0.9)
     train_data = raw_data[:split_idx]
     val_data = raw_data[split_idx:]
     print(f"Data split: {len(train_data)} train, {len(val_data)} validation examples.")
+    sentence_bucket_weights = build_sentence_bucket_weights()
+    print(f"Train sentence buckets: {format_sentence_bucket_stats(summarize_sentence_buckets(train_data))}")
+    print(f"Train bucket loss weights: {format_sentence_bucket_weights(sentence_bucket_weights)}")
 
     if args.labelf:
         print("Using label_f for hard+soft labels.")
@@ -455,7 +499,7 @@ def train(args):
         train_dataset,
         batch_size=args.per_device_batch_size,
         collate_fn=collate_wrapper,
-        shuffle=not args.checkvram,
+        shuffle=True,
         num_workers=args.num_workers,
         pin_memory=device.type == "cuda",
     )
@@ -546,6 +590,7 @@ def train(args):
                     loss_criterion,
                     device,
                     amp_dtype=amp_dtype,
+                    sentence_bucket_weights=sentence_bucket_weights,
                 )
             except Exception as exc:
                 print(f"\nError during amortized forward/loss pass at step {step}: {exc}")
@@ -674,7 +719,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train amortized single-pass sentence importance model with LoRA")
     parser.add_argument("data_path", type=str, help="Path to the JSON data file.")
     parser.add_argument("--saved_models", type=str, default="saved_amortized", help="Directory to save model checkpoints.")
-    parser.add_argument("--split_seed", type=int, default=42, help="Random seed used to shuffle the JSON records before the train/validation split.")
+    parser.add_argument("--split_seed", type=int, default=24, help="Random seed used to shuffle the JSON records before the train/validation split.")
     parser.add_argument("--max_seq_length", type=int, default=3072, help="Maximum sequence length.")
     parser.add_argument("--max_sents_for_removal", type=int, default=70, help="Maximum number of teacher redactions per example.")
     parser.add_argument("--model_name", type=str, default="answerdotai/ModernBERT-large", help="Base HuggingFace model.")
@@ -683,42 +728,28 @@ if __name__ == "__main__":
     parser.add_argument("--lora_r", type=int, default=64, help="LoRA attention dimension (rank).")
     parser.add_argument("--lora_alpha", type=int, default=16, help="LoRA alpha scaling parameter.")
     parser.add_argument("--lora_dropout", type=float, default=0.1, help="LoRA dropout probability.")
-    parser.add_argument(
-        "--gradient_checkpointing",
-        nargs="?",
-        const=True,
-        default=False,
-        type=parse_optional_bool,
-        help="Enable gradient checkpointing in the base model. Defaults to off; pass the flag alone to enable it.",
-    )
+    parser.add_argument("--gradient_checkpointing", nargs="?", const=True, default=False, type=parse_optional_bool, help="Enable gradient checkpointing in the base model. Defaults to off")
     parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["none", "sdpa", "flash_attention_2", "eager"])
-    parser.add_argument("--gradient_accumulation_steps", type=int, default=4)
-    parser.add_argument("--num_epochs", type=int, default=7, help="Number of training epochs.")
-    parser.add_argument("--per_device_batch_size", type=int, default=16, help="Batch size per GPU.")
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=2)
+    parser.add_argument("--num_epochs", type=int, default=6, help="Number of training epochs.")
+    parser.add_argument("--per_device_batch_size", type=int, default=24, help="Batch size per GPU.")
     parser.add_argument("--val_infer_batch_size", type=int, default=24, help="Batch size for compressor-style validation inference.")
-    parser.add_argument("--lr", type=float, default=7e-5, help="Learning rate.")
+    parser.add_argument("--lr", type=float, default=5e-5, help="Learning rate.")
     parser.add_argument("--amp_dtype", type=str, default="auto", choices=["auto", "bfloat16", "float16", "none"], help="Autocast dtype for CUDA. 'auto' prefers bfloat16 when supported.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-8, help="AdamW epsilon.")
     parser.add_argument("--warmup_steps", type=int, default=100, help="Linear warmup steps.")
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
     parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
-    parser.add_argument("--rank_margin", type=float, default=0.3, help="Margin between critical and non-critical sentence deltas.")
+    parser.add_argument("--rank_margin", type=float, default=0.35, help="Margin between critical and non-critical sentence deltas.")
     parser.add_argument("--rank_weight", type=float, default=1.5, help="Weight for pairwise ranking between critical and non-critical deltas.")
     parser.add_argument("--zero_anchor_weight", type=float, default=1.0, help="Weight for pulling non-critical or clue-free sentence deltas toward zero.")
     parser.add_argument("--distill_weight", type=float, default=1.0)
     parser.add_argument("--bce_weight", type=float, default=0.6)
     parser.add_argument("--val_max_seq_length", type=int, default=3072)
-    parser.add_argument("--val_t_doc", type=float, default=0.1)
+    parser.add_argument("--val_t_doc", type=float, default=0.08)
     parser.add_argument("--val_min_delta", type=float, default=0.01)
-    parser.add_argument(
-        "--val_hard_gate",
-        nargs="?",
-        const=True,
-        default=True,
-        type=parse_optional_bool
-    )
+    parser.add_argument("--val_hard_gate", nargs="?", const=True, default=True, type=parse_optional_bool)
     parser.add_argument("--top_k_checkpoints", type=int, default=3)
     parser.add_argument("--labelf", action="store_true")
-    parser.add_argument("--checkvram", action="store_true")
 
     train(parser.parse_args())

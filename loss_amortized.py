@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 
 import torch
 import torch.nn as nn
@@ -25,7 +25,7 @@ class AmortizedSentenceImportanceLoss(nn.Module):
         self.distill_weight = distill_weight
         self.bce_weight = bce_weight
         self.reduction = reduction
-        self.register_buffer("doc_pos_weight", torch.tensor([6.0], dtype=torch.float32))
+        self.register_buffer("doc_pos_weight", torch.tensor([5.0], dtype=torch.float32))
 
     def _doc_bce(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         return F.binary_cross_entropy_with_logits(
@@ -86,6 +86,7 @@ class AmortizedSentenceImportanceLoss(nn.Module):
         teacher_scores: torch.Tensor,
         teacher_origin_ids: torch.Tensor,
         teacher_context_indices: torch.Tensor,
+        example_weights: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         device = student_chunk_logits.device
         teacher_scores = teacher_scores.to(device)
@@ -147,8 +148,24 @@ class AmortizedSentenceImportanceLoss(nn.Module):
             return torch.tensor(0.0, device=device, requires_grad=True)
 
         losses = torch.stack(per_example_losses)
+        weights = None
+        if example_weights is not None:
+            weights = example_weights.to(device=device, dtype=losses.dtype)
+            if weights.ndim != 1 or weights.numel() != losses.numel():
+                raise ValueError(
+                    f"example_weights shape {tuple(weights.shape)} does not match per-example losses {tuple(losses.shape)}."
+                )
+            if torch.any(weights < 0):
+                raise ValueError("example_weights must be non-negative.")
+
         if self.reduction == "mean":
+            if weights is not None:
+                return (losses * weights).sum() / weights.sum().clamp_min(1e-8)
             return losses.mean()
         if self.reduction == "sum":
+            if weights is not None:
+                return (losses * weights).sum()
             return losses.sum()
+        if weights is not None:
+            return losses * weights
         return losses
