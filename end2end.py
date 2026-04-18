@@ -26,8 +26,10 @@ from utils import (
 warnings.filterwarnings("ignore")
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["TOKENIZERS_PARALLELISM"] = "true"
-MAX_OUT_LENGTH = 256
-MAX_IN_LENGTH = 9216
+MAX_OUT_LENGTH = 512
+MAX_IN_LENGTH = 10240
+PREPROCESS_WORKERS_ENV = "END2END_PREPROCESS_WORKERS"
+DEFAULT_PREPROCESS_WORKER_CAP = 32
 
 
 def parse_visible_cuda_devices(raw_value: Optional[str]) -> Optional[List[str]]:
@@ -56,6 +58,27 @@ def cleanup_failed_cuda_load():
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def resolve_preprocess_worker_count() -> int:
+    """Keep preprocessing parallelism useful without oversubscribing the machine."""
+    available_workers = max(1, (os.cpu_count() or 2) - 2)
+    worker_cap = DEFAULT_PREPROCESS_WORKER_CAP
+    raw_worker_cap = os.environ.get(PREPROCESS_WORKERS_ENV)
+
+    if raw_worker_cap:
+        try:
+            worker_cap = int(raw_worker_cap)
+            if worker_cap <= 0:
+                raise ValueError
+        except ValueError:
+            warnings.warn(
+                f"Ignoring invalid {PREPROCESS_WORKERS_ENV}={raw_worker_cap!r}; "
+                f"using default cap {DEFAULT_PREPROCESS_WORKER_CAP}."
+            )
+            worker_cap = DEFAULT_PREPROCESS_WORKER_CAP
+
+    return min(available_workers, worker_cap)
 
 
 def resolve_reader_input_device(model, fallback_device: torch.device) -> torch.device:
@@ -121,12 +144,13 @@ class EndToEndPipeline:
     def __init__(self, compressor_model_path: str, reader_model_name: str = None, 
                  k: int = 10, t_doc: float = 0.12, min_delta: float = 0.01,
                  reader_batch_size: int = 8, use_auto_dtype: bool = False,
-                 api_model: str = None, use_raw: bool = False):
+                 api_model: str = None, use_raw: bool = False, hard_gate: bool = True):
         self.k = k
         self.reader_batch_size = reader_batch_size  # Used as batch size for local model OR thread count for API
         self.use_api = api_model is not None
         self.api_model = api_model
         self.use_raw = use_raw  # Skip compression if True
+        self.hard_gate = hard_gate
         self.cuda_visible_devices_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
         self.cuda_visible_devices = parse_visible_cuda_devices(self.cuda_visible_devices_raw)
         
@@ -160,6 +184,11 @@ class EndToEndPipeline:
             print(f"API parallel threads: {self.reader_batch_size}")
         
         print(f"Compression mode: {'DISABLED (raw contexts)' if self.use_raw else 'ENABLED'}")
+        if not self.use_raw:
+            print(
+                f"Compression strategy: DocFirstAdaptive "
+                f"(t_doc={t_doc}, min_delta={min_delta}, hard_gate={hard_gate})"
+            )
         
         # Load compressor model and tokenizer only if not using raw mode
         if not self.use_raw:
@@ -210,7 +239,7 @@ class EndToEndPipeline:
                 t_doc=t_doc,
                 min_delta_threshold=min_delta,
                 device=self.device,
-                hard_gate=True,
+                hard_gate=hard_gate,
                 spacy=nlp
             )
         else:
@@ -423,8 +452,9 @@ class EndToEndPipeline:
         # Prepare data for parallel processing
         questions_with_k = [(q, self.k) for q in questions]
         
-        # Use ProcessPoolExecutor for CPU-bound preprocessing
-        max_workers = max(1, (os.cpu_count() or 2) - 2)
+        # Cap workers so multiple concurrent checkpoint runs do not oversubscribe CPU/RAM.
+        max_workers = resolve_preprocess_worker_count()
+        print(f"Preprocessing workers: {max_workers}")
         with ProcessPoolExecutor(max_workers=max_workers) as executor:
             preprocessed_segments = list(tqdm(
                 executor.map(preprocess_single_question, questions_with_k),
@@ -511,6 +541,7 @@ def main():
     parser.add_argument('--reader_batch_size', '-rb', type=int, default=8, help='Batch size for reader')
     parser.add_argument('--t_doc', type=float, default=0.12, help='t_doc for document compression')
     parser.add_argument('--min_delta', type=float, default=0.01, help='Minimum delta for compression')
+    parser.add_argument('--soft_gate', action='store_true', help='Enable DocFirst soft rescue gate instead of hard document gate')
     parser.add_argument('--auto_dtype', '-ad', action='store_true', help='Use torch_dtype="auto" for reader model loading')
     parser.add_argument('--api', '-api', type=str, default=None, help='Vertex AI model name. If set, uses API instead of local')
     parser.add_argument('--raw', action='store_true', help='Skip compression and use raw contexts for baseline comparison')
@@ -531,7 +562,8 @@ def main():
         reader_batch_size=args.reader_batch_size,
         use_auto_dtype=args.auto_dtype,
         api_model=args.api,
-        use_raw=args.raw
+        use_raw=args.raw,
+        hard_gate=not args.soft_gate,
     )
 
     # Load input data
