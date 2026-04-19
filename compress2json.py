@@ -12,6 +12,12 @@ from transformers import AutoTokenizer
 
 from model3 import TextProbNet
 from compress import QueryAwareCompressor
+from infer_m3 import (
+    DEFAULT_COMPRESS_STRATEGY,
+    DEFAULT_HARD_GATE,
+    DEFAULT_MIN_DELTA,
+    DEFAULT_T_DOC,
+)
 
 
 # Load spaCy model for sentence segmentation
@@ -224,8 +230,9 @@ def compress_contexts_batch(
     model: nn.Module,
     tokenizer: AutoTokenizer,
     device: torch.device,
-    t_doc: float = 0.22,
-    min_delta: float = 0.01,
+    t_doc: float = DEFAULT_T_DOC,
+    min_delta: float = DEFAULT_MIN_DELTA,
+    hard_gate: bool = DEFAULT_HARD_GATE,
 ) -> List[Dict]:
     """Main function to compress contexts for multiple questions in batches."""
     # Initialize the compressor
@@ -235,8 +242,9 @@ def compress_contexts_batch(
         t_doc=t_doc,
         min_delta_threshold=min_delta,
         device=device,
-        hard_gate=True,
-        spacy=nlp
+        hard_gate=hard_gate,
+        spacy=nlp,
+        strategy_name=DEFAULT_COMPRESS_STRATEGY,
     )
     all_results = []
 
@@ -298,8 +306,9 @@ def main():
     parser.add_argument('--k', '-k', type=int, default=10, help='Top k contexts to process')
     parser.add_argument('--batch_size', '-b', type=int, default=32, help='Batch size for processing')
     parser.add_argument('--model_path', '-m', required=True, help='Path to the model directory')
-    parser.add_argument('--t_doc', type=float, default=0.12, help='t_doc for document compression')
-    parser.add_argument('--min_delta', type=float, default=0.01, help='Minimum delta for compression')
+    parser.add_argument('--t_doc', type=float, default=DEFAULT_T_DOC, help='DocFirst document probability threshold')
+    parser.add_argument('--min_delta', type=float, default=DEFAULT_MIN_DELTA, help='Minimum sentence delta for compression')
+    parser.add_argument('--hard_gate', action='store_true', help='Disable DocFirst soft rescue gate')
 
     args = parser.parse_args()
 
@@ -348,6 +357,7 @@ def main():
         device,
         t_doc=args.t_doc,
         min_delta=args.min_delta,
+        hard_gate=args.hard_gate,
     )
 
     # Save output

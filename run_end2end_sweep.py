@@ -18,6 +18,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
+from infer_m3 import (
+    DEFAULT_COMPRESS_STRATEGY,
+    DEFAULT_HARD_GATE,
+    DEFAULT_MIN_DELTA,
+    DEFAULT_RECALL_MAX_KEEP_RATIO,
+    DEFAULT_RECALL_MIN_KEEP,
+    DEFAULT_RECALL_MIN_KEEP_RATIO,
+    DEFAULT_T_DOC,
+)
+
 
 DEFAULT_INPUTS = (
     "retrieved/contriever-msmarco_HotpotQA/dev.json",
@@ -27,13 +37,13 @@ DEFAULT_INPUTS = (
 DEFAULT_BATCH_SIZES = (4, 8)
 DEFAULT_GPU_IDS = ("7", "6", "5", "4")
 FIXED_K = 5
-FIXED_T_DOC = 0.05
-FIXED_MIN_DELTA = 0.05
-FIXED_HARD_GATE = False
-FIXED_COMPRESS_STRATEGY = "recall_adaptive"
-FIXED_RECALL_MIN_KEEP_RATIO = 0.20
-FIXED_RECALL_MAX_KEEP_RATIO = 0.50
-FIXED_RECALL_MIN_KEEP = 1
+FIXED_T_DOC = DEFAULT_T_DOC
+FIXED_MIN_DELTA = DEFAULT_MIN_DELTA
+FIXED_HARD_GATE = DEFAULT_HARD_GATE
+FIXED_COMPRESS_STRATEGY = DEFAULT_COMPRESS_STRATEGY
+FIXED_RECALL_MIN_KEEP_RATIO = DEFAULT_RECALL_MIN_KEEP_RATIO
+FIXED_RECALL_MAX_KEEP_RATIO = DEFAULT_RECALL_MAX_KEEP_RATIO
+FIXED_RECALL_MIN_KEEP = DEFAULT_RECALL_MIN_KEEP
 CHECKPOINT_REQUIRED_FILES = ("custom_config.json", "pytorch_model.bin")
 REQUIRED_METRIC_KEYS = ("total_questions", "exact_match_pct", "f1_pct")
 
@@ -271,8 +281,8 @@ def run_end2end_once(
         "--recall_min_keep",
         str(FIXED_RECALL_MIN_KEEP),
     ]
-    if not FIXED_HARD_GATE:
-        cmd.append("--soft_gate")
+    if FIXED_HARD_GATE:
+        cmd.append("--hard_gate")
 
     started_at = iso_now()
     start_perf = time.perf_counter()

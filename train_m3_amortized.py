@@ -18,7 +18,7 @@ from tqdm.auto import tqdm
 from transformers import AutoTokenizer, get_linear_schedule_with_warmup
 
 from amortized_data import AmortizedSentImpSet, build_amortized_student_batch, collate_fn_amortized_sent_imp
-from infer_m3_a import AdaptiveThresholdStrategy, DocFirstInferenceStrategy
+from infer_m3 import AdaptiveThresholdStrategy, DocFirstInferenceStrategy
 from loss_amortized import AmortizedSentenceImportanceLoss
 from model3 import TextProbNet
 

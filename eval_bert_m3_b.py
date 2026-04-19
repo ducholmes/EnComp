@@ -19,7 +19,7 @@ from model3 import TextProbNet
 import multiprocessing as mp
 from functools import partial
 
-from infer_m3_a import DocFirstInferenceStrategy, AdaptiveThresholdStrategy
+from infer_m3 import DocFirstInferenceStrategy, AdaptiveThresholdStrategy
 LABEL = "label"
 
 

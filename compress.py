@@ -6,10 +6,13 @@ from typing import List, Tuple
 from spacy.language import Language
 from tqdm import tqdm
 from amortized_data import build_amortized_student_batch
-from infer_m3_a import (
-    AdaptiveThresholdStrategy,
-    DocFirstInferenceStrategy,
-    RecallAdaptiveThresholdStrategy,
+from infer_m3 import (
+    DEFAULT_COMPRESS_STRATEGY,
+    DEFAULT_HARD_GATE,
+    DEFAULT_RECALL_MAX_KEEP_RATIO,
+    DEFAULT_RECALL_MIN_KEEP,
+    DEFAULT_RECALL_MIN_KEEP_RATIO,
+    build_doc_first_strategy,
 )
 
 MAX_LENGTH = 2048
@@ -30,12 +33,12 @@ class QueryAwareCompressor:
         t_doc: float,
         min_delta_threshold: float,
         device: torch.device,
-        hard_gate: bool = True,
+        hard_gate: bool = DEFAULT_HARD_GATE,
         spacy: Language = None,
-        strategy_name: str = "adaptive",
-        recall_min_keep_ratio: float = 0.20,
-        recall_max_keep_ratio: float = 0.50,
-        recall_min_keep: int = 1,
+        strategy_name: str = DEFAULT_COMPRESS_STRATEGY,
+        recall_min_keep_ratio: float = DEFAULT_RECALL_MIN_KEEP_RATIO,
+        recall_max_keep_ratio: float = DEFAULT_RECALL_MAX_KEEP_RATIO,
+        recall_min_keep: int = DEFAULT_RECALL_MIN_KEEP,
     ):
         """
         Initializes the compressor with a pre-loaded model and inference hyperparameters.
@@ -44,35 +47,23 @@ class QueryAwareCompressor:
             model (nn.Module): The pre-loaded TextProbNet model.
             tokenizer (AutoTokenizer): The pre-loaded tokenizer corresponding to the model.
             t_doc (float): The sigmoid probability threshold for the DocFirstInferenceStrategy.
-            min_delta_threshold (float): The minimum delta for the AdaptiveThresholdStrategy.
+            min_delta_threshold (float): The minimum delta used by the sentence selector.
             device (torch.device): The device to run inference on (e.g., torch.device("cuda:0")).
-            hard_gate (bool): If True, disables the soft-gating in DocFirstInferenceStrategy.
-            strategy_name (str): Sentence selector name: "adaptive" or "recall_adaptive".
+            hard_gate (bool): If True, disables DocFirst soft-gating rescue.
+            strategy_name (str): Sentence selector name. Defaults to the finalized recall-adaptive path.
         """
         self.model = model.to(device).eval()
         self.tokenizer = tokenizer
         self.device = device
         
-        # Initialize the two-stage inference strategy
-        if strategy_name == "adaptive":
-            base_strategy = AdaptiveThresholdStrategy(min_delta_threshold=min_delta_threshold)
-        elif strategy_name == "recall_adaptive":
-            base_strategy = RecallAdaptiveThresholdStrategy(
-                min_delta_threshold=min_delta_threshold,
-                min_keep_ratio=recall_min_keep_ratio,
-                max_keep_ratio=recall_max_keep_ratio,
-                min_keep=recall_min_keep,
-            )
-        else:
-            raise ValueError(
-                f"Unknown compression strategy: {strategy_name}. "
-                "Available: adaptive, recall_adaptive."
-            )
-
-        self.inference_strategy = DocFirstInferenceStrategy(
-            base_strategy=base_strategy,
-            T_doc=t_doc,
-            hard_gate=hard_gate
+        self.inference_strategy = build_doc_first_strategy(
+            strategy_name=strategy_name,
+            t_doc=t_doc,
+            min_delta_threshold=min_delta_threshold,
+            hard_gate=hard_gate,
+            recall_min_keep_ratio=recall_min_keep_ratio,
+            recall_max_keep_ratio=recall_max_keep_ratio,
+            recall_min_keep=recall_min_keep,
         )
         
         # Load spaCy for sentence splitting

@@ -16,33 +16,30 @@ from sklearn.metrics import (
     f1_score,
 )
 
-# Import only the needed strategies
-from infer_m3_b import (
-    DynamicThresholdStrategy, 
-    HierarchicalStrategy,
-    BaseInferenceStrategy
-)
-from infer_m3_a import (
+from infer_m3 import (
     AdaptiveThresholdStrategy,
-    MarginBasedStrategy,
+    BaseInferenceStrategy,
+    DynamicThresholdStrategy,
+    HierarchicalStrategy,
     InferenceStrategy,
+    MarginBasedStrategy,
     NormAbsAdaptiveThreshStrategy,
 )
 from tqdm import tqdm
 from model3 import TextProbNet
 LABEL = "label"
 
-# Helper function to get strategy instances (only for the four strategies)
+# Helper function to get strategy instances for the selected legacy/eval strategies.
 def get_strategy_instance(strategy_name: str, strategy_specific_kwargs: Optional[Dict] = None) -> Any:
     strategy_specific_kwargs = strategy_specific_kwargs or {}
     
-    # Strategies from infer_m3_b.py
+    # Enhanced/eval strategies from infer_m3.py
     if strategy_name == "dynamic":
         return DynamicThresholdStrategy(**strategy_specific_kwargs)
     elif strategy_name == "hierarchical":
         return HierarchicalStrategy(**strategy_specific_kwargs)
     
-    # Strategies from infer_m3_a.py
+    # Strategies from infer_m3.py
     elif strategy_name == "adaptive":
         return AdaptiveThresholdStrategy(**strategy_specific_kwargs)
     elif strategy_name == "margin":
@@ -236,18 +233,18 @@ def evaluate_model_strategy_search(
 ) -> Dict[str, Any]:
     """
     Evaluate strategies using pre-computed deltas by searching for the best
-    inference strategy and min_delta combination among predefined options from both modules.
+    inference strategy and min_delta combination among predefined options.
     """
     strategy_configs = strategy_configs or {}
 
     # Strategy and Min Delta Search Phase
     print("\n--- Starting Strategy and Min Delta Search ---")
     
-    # Only include the four specified strategies
+    # Only include the selected legacy/eval strategies.
     strategies_to_evaluate = [
-        # From infer_m3_b.py
+        # Enhanced/eval strategies from infer_m3.py
         "dynamic", "hierarchical",
-        # From infer_m3_a.py  
+        # Legacy selectors from infer_m3.py
         "adaptive", "margin", "norm_adaptive",
     ]
     
@@ -303,7 +300,7 @@ def evaluate_model_strategy_search(
                 elif n_sentences == 0:
                     predicted_labels_list = []
                 else:
-                    # Create context info for enhanced strategies (infer_m3_b)
+                    # Create context info for enhanced strategies
                     context_info = {
                         'n_sentences': n_sentences,
                         'example_index': original_example.get("id", "N/A"), 
@@ -323,7 +320,7 @@ def evaluate_model_strategy_search(
                                     p0=p0,
                                     min_positive_delta=min_delta
                                 )
-                            # Try with context_info first (for infer_m3_b strategies)
+                            # Try with context_info first for enhanced strategies
                             elif strategy_name in ["dynamic", "hierarchical"]:
                                 predicted_labels_list = inference_strategy.predict_critical_sentences(
                                     deltas=deltas, 
@@ -331,7 +328,7 @@ def evaluate_model_strategy_search(
                                     context_info=context_info
                                 )
                             else:
-                                # Fallback for other infer_m3_a strategies that don't accept context_info
+                                # Fallback for other infer_m3 strategies that don't accept context_info
                                 predicted_labels_list = inference_strategy.predict_critical_sentences(
                                     deltas=deltas, 
                                     min_positive_delta=min_delta

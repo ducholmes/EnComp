@@ -13,6 +13,16 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 
 from model3 import TextProbNet
 from compress import QueryAwareCompressor
+from infer_m3 import (
+    DEFAULT_COMPRESS_STRATEGY,
+    DEFAULT_HARD_GATE,
+    DEFAULT_MIN_DELTA,
+    DEFAULT_RECALL_MAX_KEEP_RATIO,
+    DEFAULT_RECALL_MIN_KEEP,
+    DEFAULT_RECALL_MIN_KEEP_RATIO,
+    DEFAULT_T_DOC,
+    STRATEGY_CHOICES,
+)
 from utils import (
     print_evaluation_results,
     format_prompt,
@@ -142,13 +152,13 @@ def preprocess_single_question(question_data_with_k):
 
 class EndToEndPipeline:
     def __init__(self, compressor_model_path: str, reader_model_name: str = None, 
-                 k: int = 10, t_doc: float = 0.12, min_delta: float = 0.01,
+                 k: int = 10, t_doc: float = DEFAULT_T_DOC, min_delta: float = DEFAULT_MIN_DELTA,
                  reader_batch_size: int = 8, use_auto_dtype: bool = False,
-                 api_model: str = None, use_raw: bool = False, hard_gate: bool = True,
-                 compress_strategy: str = "adaptive",
-                 recall_min_keep_ratio: float = 0.20,
-                 recall_max_keep_ratio: float = 0.50,
-                 recall_min_keep: int = 1):
+                 api_model: str = None, use_raw: bool = False, hard_gate: bool = DEFAULT_HARD_GATE,
+                 compress_strategy: str = DEFAULT_COMPRESS_STRATEGY,
+                 recall_min_keep_ratio: float = DEFAULT_RECALL_MIN_KEEP_RATIO,
+                 recall_max_keep_ratio: float = DEFAULT_RECALL_MAX_KEEP_RATIO,
+                 recall_min_keep: int = DEFAULT_RECALL_MIN_KEEP):
         self.k = k
         self.reader_batch_size = reader_batch_size  # Used as batch size for local model OR thread count for API
         self.use_api = api_model is not None
@@ -551,13 +561,14 @@ def main():
     parser.add_argument('--batch_size', '-b', type=int, default=16, help='Number of queries to process per batch')
     parser.add_argument('--k', '-k', type=int, default=5, help='Top k contexts to process')
     parser.add_argument('--reader_batch_size', '-rb', type=int, default=8, help='Batch size for reader')
-    parser.add_argument('--t_doc', type=float, default=0.12, help='t_doc for document compression')
-    parser.add_argument('--min_delta', type=float, default=0.01, help='Minimum delta for compression')
-    parser.add_argument('--soft_gate', action='store_true', help='Enable DocFirst soft rescue gate instead of hard document gate')
-    parser.add_argument('--compress_strategy', choices=["adaptive", "recall_adaptive"], default="adaptive")
-    parser.add_argument('--recall_min_keep_ratio', type=float, default=0.20)
-    parser.add_argument('--recall_max_keep_ratio', type=float, default=0.50)
-    parser.add_argument('--recall_min_keep', type=int, default=1)
+    parser.add_argument('--t_doc', type=float, default=DEFAULT_T_DOC, help='DocFirst document probability threshold')
+    parser.add_argument('--min_delta', type=float, default=DEFAULT_MIN_DELTA, help='Minimum sentence delta for compression')
+    parser.add_argument('--hard_gate', action='store_true', help='Disable DocFirst soft rescue gate')
+    parser.add_argument('--soft_gate', action='store_true', help='Deprecated no-op; soft gate is now the default')
+    parser.add_argument('--compress_strategy', choices=STRATEGY_CHOICES, default=DEFAULT_COMPRESS_STRATEGY)
+    parser.add_argument('--recall_min_keep_ratio', type=float, default=DEFAULT_RECALL_MIN_KEEP_RATIO)
+    parser.add_argument('--recall_max_keep_ratio', type=float, default=DEFAULT_RECALL_MAX_KEEP_RATIO)
+    parser.add_argument('--recall_min_keep', type=int, default=DEFAULT_RECALL_MIN_KEEP)
     parser.add_argument('--auto_dtype', '-ad', action='store_true', help='Use torch_dtype="auto" for reader model loading')
     parser.add_argument('--api', '-api', type=str, default=None, help='Vertex AI model name. If set, uses API instead of local')
     parser.add_argument('--raw', action='store_true', help='Skip compression and use raw contexts for baseline comparison')
@@ -579,7 +590,7 @@ def main():
         use_auto_dtype=args.auto_dtype,
         api_model=args.api,
         use_raw=args.raw,
-        hard_gate=not args.soft_gate,
+        hard_gate=args.hard_gate,
         compress_strategy=args.compress_strategy,
         recall_min_keep_ratio=args.recall_min_keep_ratio,
         recall_max_keep_ratio=args.recall_max_keep_ratio,

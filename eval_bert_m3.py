@@ -17,7 +17,7 @@ from sklearn.metrics import (
 from concurrent.futures import ProcessPoolExecutor
 import torch.multiprocessing as mp
 
-from infer_m3_b import run_enhanced_inference  # Updated import for the enhanced inference module
+from infer_m3 import run_enhanced_inference
 from tqdm import tqdm
 from model3 import TextProbNet
 
