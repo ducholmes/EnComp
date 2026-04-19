@@ -1,6 +1,7 @@
 import torch
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
+from torch.amp import GradScaler, autocast
 import torch.cuda as cuda
 
 from transformers import (
@@ -26,16 +27,48 @@ from data_load_a import (
     SentImpSet,
     collate_fn_sent_imp,
 )
-from loss_capped import SentenceImportanceLoss
+from loss import SentenceImportanceLoss
 from model3 import TextProbNet
 
-def validate_model(model, val_dataloader, loss_criterion, device):
+
+def resolve_precision(precision: str, device: torch.device):
+    """Resolve precision settings for a training run."""
+    if device.type != "cuda" or precision == "fp32":
+        return torch.float32, False, False
+
+    if precision == "auto":
+        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    elif precision == "bf16":
+        amp_dtype = torch.bfloat16
+    elif precision == "fp16":
+        amp_dtype = torch.float16
+    else:
+        raise ValueError(f"Unknown precision: {precision}")
+
+    return amp_dtype, True, amp_dtype == torch.float16
+
+
+def forward_loss(model, loss_criterion, batch_tensors, device, amp_dtype, use_amp):
+    input_ids, attention_mask, origin_ids, context_indices, labels_map = batch_tensors
+    with autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        probabilities, _ = model(input_ids=input_ids, attention_mask=attention_mask)
+        loss = loss_criterion(
+            model_outputs=probabilities,
+            origin_ids=origin_ids,
+            context_indices=context_indices,
+            labels_map=labels_map,
+        )
+    return probabilities, loss
+
+
+def validate_model(model, val_dataloader, loss_criterion, device, amp_dtype, use_amp):
     model.eval()
     total_val_loss = 0.0
     val_progress_bar = tqdm(val_dataloader, desc="Validation", leave=False, dynamic_ncols=True, file=sys.stdout)
 
     with torch.no_grad():
         for batch in val_progress_bar:
+            input_ids = attention_mask = probabilities = loss = None
             try:
                 input_ids = batch["input_ids"].to(device, non_blocking=True)
                 attention_mask = batch["attention_mask"].to(device, non_blocking=True)
@@ -43,12 +76,13 @@ def validate_model(model, val_dataloader, loss_criterion, device):
                 context_indices = batch["context_indices"]
                 labels_map = batch["labels_map"]
 
-                probabilities, _ = model(input_ids=input_ids, attention_mask=attention_mask)
-                loss = loss_criterion(
-                    model_outputs=probabilities,
-                    origin_ids=origin_ids,
-                    context_indices=context_indices,
-                    labels_map=labels_map,
+                probabilities, loss = forward_loss(
+                    model=model,
+                    loss_criterion=loss_criterion,
+                    batch_tensors=(input_ids, attention_mask, origin_ids, context_indices, labels_map),
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
                 )
 
                 if isinstance(loss, torch.Tensor):
@@ -68,6 +102,11 @@ def validate_model(model, val_dataloader, loss_criterion, device):
     return avg_val_loss
 
 def train(args):
+    if args.seed is not None:
+        torch.manual_seed(args.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(args.seed)
+
     if torch.cuda.is_available():
         device = torch.device("cuda")
         print(f"Using GPU: {torch.cuda.get_device_name(0)}")
@@ -75,8 +114,8 @@ def train(args):
         device = torch.device("cpu")
         print("Using CPU")
 
-    pt_dtype = torch.float32
-    print(f"Using precision: {pt_dtype}")
+    amp_dtype, use_amp, use_grad_scaler = resolve_precision(args.precision, device)
+    print(f"Using precision: {amp_dtype} (autocast={use_amp}, grad_scaler={use_grad_scaler})")
 
     print(f"Loading tokenizer: {args.model_name}")
     try:
@@ -115,13 +154,17 @@ def train(args):
         print("Error: No training data after split.")
         return
 
+    label_tag = "label_f" if args.labelf else args.label_key
+    if label_tag != "label":
+        print(f"Using sentence label key: {label_tag}")
+
     collate_wrapper = functools.partial(
         collate_fn_sent_imp,
         tokenizer=tokenizer,
         max_length=args.max_seq_length,
     )
 
-    train_dataset = SentImpSet(train_data, tokenizer)
+    train_dataset = SentImpSet(train_data, tokenizer, label_tag)
     
     # Disable shuffle when sorting by length
     shuffle_train = not args.checkvram
@@ -136,7 +179,7 @@ def train(args):
 
     val_dataloader = None
     if val_data:
-        val_dataset = SentImpSet(val_data, tokenizer)
+        val_dataset = SentImpSet(val_data, tokenizer, label_tag)
         val_dataloader = DataLoader(
             val_dataset,
             batch_size=args.per_device_batch_size,
@@ -214,7 +257,12 @@ def train(args):
             "lr": args.lr,
         }
     ]
-    optimizer = AdamW(optimizer_grouped_parameters, lr=args.lr, eps=args.adam_epsilon)
+    optimizer = AdamW(
+        optimizer_grouped_parameters,
+        lr=args.lr,
+        eps=args.adam_epsilon,
+        weight_decay=args.weight_decay,
+    )
     print("Optimizer created for trainable parameters (LoRA + Head).")
 
     num_update_steps_per_epoch = max(1, len(train_dataloader) // args.gradient_accumulation_steps)
@@ -225,7 +273,7 @@ def train(args):
     )
     print("Scheduler created.")
 
-    # scaler = GradScaler()
+    scaler = GradScaler(device="cuda", enabled=use_grad_scaler)
 
     print("\n--- Starting LoRA Training ---")
     print(f"  Num Epochs = {args.num_epochs}")
@@ -233,7 +281,11 @@ def train(args):
     print(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
     print(f"  Effective Batch Size = {args.per_device_batch_size * args.gradient_accumulation_steps}")
     print(f"  Total Optimization Steps = {total_steps}")
-    print(f"  Precision = {pt_dtype}")
+    print(f"  Precision = {amp_dtype}")
+    print(f"  Autocast = {use_amp}")
+    print(f"  GradScaler = {use_grad_scaler}")
+    print(f"  Weight decay = {args.weight_decay}")
+    print(f"  Label key = {label_tag}")
     print(f"  Gradient Checkpointing = {args.gradient_checkpointing}")
     print(f"  Attention Implementation = {args.attn_implementation}")
     print(f"  Sort by length = {args.checkvram}")
@@ -266,14 +318,13 @@ def train(args):
                 continue
 
             try:
-                probabilities, _ = model(
-                    input_ids=input_ids, attention_mask=attention_mask
-                )
-                loss = loss_criterion(
-                    model_outputs=probabilities,
-                    origin_ids=origin_ids,
-                    context_indices=context_indices,
-                    labels_map=labels_map,
+                probabilities, loss = forward_loss(
+                    model=model,
+                    loss_criterion=loss_criterion,
+                    batch_tensors=(input_ids, attention_mask, origin_ids, context_indices, labels_map),
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
                 )
             except Exception as e:
                 print(f"\nError during model forward pass (step {step}): {e}")
@@ -285,16 +336,18 @@ def train(args):
                 print(f"\nWarning: Loss is not a tensor at step {step}. Type: {type(loss)}. Skipping.")
                 continue
 
-            loss.backward()
-            current_vram_gb = cuda.memory_reserved() / 1024**3
+            scaler.scale(loss).backward()
+            current_vram_gb = cuda.memory_reserved() / 1024**3 if device.type == "cuda" else 0.0
             peak_vram_gb = max(peak_vram_gb, current_vram_gb)
 
             if (step + 1) % args.gradient_accumulation_steps == 0 or (step + 1) == len(train_dataloader):
+                scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(
                     [p for p in model.parameters() if p.requires_grad],
                     args.max_grad_norm
                 )
-                optimizer.step()
+                scaler.step(optimizer)
+                scaler.update()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
@@ -328,12 +381,31 @@ def train(args):
 
         # If validation data exists, run validation and save only if validation loss improves
         if val_dataloader:
-            avg_val_loss = validate_model(model, val_dataloader, loss_criterion, device)
+            avg_val_loss = validate_model(
+                model,
+                val_dataloader,
+                loss_criterion,
+                device,
+                amp_dtype,
+                use_amp,
+            )
             if avg_val_loss < best_val_loss:
                 best_val_loss = avg_val_loss
                 if args.saved_models:
                     output_path = os.path.join(args.saved_models, f"epoch_{epoch+1}")
                     os.makedirs(output_path, exist_ok=True)
+                    conf_file_path = os.path.join(output_path, "conf.txt")
+                    with open(conf_file_path, "w", encoding="utf-8") as conf_file:
+                        conf_file.write(f"precision: {args.precision}\n")
+                        conf_file.write(f"amp_dtype: {amp_dtype}\n")
+                        conf_file.write(f"label_key: {label_tag}\n")
+                        conf_file.write(f"margin_m1: {args.margin_m1}\n")
+                        conf_file.write(f"margin_m2: {args.margin_m2}\n")
+                        conf_file.write(f"margin_m3: {args.margin_m3}\n")
+                        conf_file.write(f"alpha: {args.alpha}\n")
+                        conf_file.write(f"beta: {args.beta}\n")
+                        conf_file.write(f"gamma: {args.gamma}\n")
+                        conf_file.write(f"weight_decay: {args.weight_decay}\n")
                     print(f"Validation improved (avg_val_loss: {avg_val_loss:.4f}). Saving model checkpoint to {output_path}")
                     try:
                         # Merge LoRA weights into the base model
@@ -361,9 +433,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train Sentence Importance Model with LoRA")
 
     parser.add_argument("data_path", type=str, help="Path to the JSON data file.")
-    parser.add_argument("--saved_models", type=str, default="saved", help="Directory to save model checkpoints.")
+    parser.add_argument("--saved_models", "-sm", type=str, default="saved", help="Directory to save model checkpoints.")
     parser.add_argument("--max_seq_length", type=int, default=2000, help="Maximum sequence length.")
-    parser.add_argument("--model_name", type=str, default="answerdotai/ModernBERT-large", help="Base HuggingFace model.")
+    parser.add_argument("--model_name", "-m", type=str, default="answerdotai/ModernBERT-large", help="Base HuggingFace model.")
     parser.add_argument("--dropout_rate", type=float, default=0.1, help="Dropout rate for the custom head.")
     parser.add_argument("--lora_r", type=int, default=64, help="LoRA attention dimension (rank).")
     parser.add_argument("--lora_alpha", type=int, default=16, help="LoRA alpha scaling parameter.")
@@ -372,12 +444,17 @@ if __name__ == "__main__":
     parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["none", "sdpa", "flash_attention_2"])
     parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
     parser.add_argument("--num_epochs", type=int, default=15, help="Number of training epochs.")
-    parser.add_argument("--per_device_batch_size", type=int, default=1, help="Batch size per GPU (micro-batch).")
+    parser.add_argument("--per_device_batch_size", "-bs", type=int, default=1, help="Batch size per GPU (micro-batch).")
     parser.add_argument("--lr", type=float, default=8e-5, help="Learning rate.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-8, help="AdamW epsilon.")
+    parser.add_argument("--weight_decay", type=float, default=0.0, help="AdamW weight decay.")
     parser.add_argument("--warmup_steps", type=int, default=100, help="Linear warmup steps.")
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
     parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
+    parser.add_argument("--precision", choices=["fp32", "auto", "bf16", "fp16"], default="fp32")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--label_key", type=str, default="label")
+    parser.add_argument("--labelf", action="store_true", help="Shortcut for --label_key label_f.")
     parser.add_argument("--margin_m1", type=float, default=0.3)
     parser.add_argument("--margin_m2", type=float, default=0.2)
     parser.add_argument("--margin_m3", type=float, default=0.06)

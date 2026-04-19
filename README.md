@@ -79,6 +79,6 @@ L_doc = BCE(p(q|full), 1[chunk has any critical sentence])
 
 So, the total loss is a weighted sum of distillation, ranking, zero-anchoring, and document BCE.
 
-Updated Loss: we included BCE loss in loss_a script.
+Updated original loss: `loss.py` is the canonical leave-one-out loss with document BCE.
 
 https://cloud.google.com/vertex-ai/docs/authentication
