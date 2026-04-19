@@ -2,7 +2,6 @@ import json
 import argparse
 import os
 import time
-import spacy
 import torch
 import torch.nn as nn
 from typing import List, Dict, Any, Tuple
@@ -16,13 +15,21 @@ from infer_m3 import (
     DEFAULT_COMPRESS_STRATEGY,
     DEFAULT_HARD_GATE,
     DEFAULT_MIN_DELTA,
+    DEFAULT_RECALL_MAX_KEEP_RATIO,
+    DEFAULT_RECALL_MIN_KEEP,
+    DEFAULT_RECALL_MIN_KEEP_RATIO,
     DEFAULT_T_DOC,
+    STRATEGY_CHOICES,
 )
+from utils import load_spacy_pipeline
 
 
 # Load spaCy model for sentence segmentation
-nlp = spacy.load("en_core_web_md", exclude=['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec'])
-nlp.enable_pipe("senter")
+SPACY_EXCLUDE = ['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec', 'attribute_ruler']
+nlp = load_spacy_pipeline(
+    preferred_models=["en_core_web_md", "en_core_web_sm"],
+    exclude=SPACY_EXCLUDE,
+)
 
 def count_sentences(text: str) -> int:
     """Count the number of sentences in a text using spaCy."""
@@ -233,8 +240,15 @@ def compress_contexts_batch(
     t_doc: float = DEFAULT_T_DOC,
     min_delta: float = DEFAULT_MIN_DELTA,
     hard_gate: bool = DEFAULT_HARD_GATE,
+    compress_strategy: str = DEFAULT_COMPRESS_STRATEGY,
+    recall_min_keep_ratio: float = DEFAULT_RECALL_MIN_KEEP_RATIO,
+    recall_max_keep_ratio: float = DEFAULT_RECALL_MAX_KEEP_RATIO,
+    recall_min_keep: int = DEFAULT_RECALL_MIN_KEEP,
 ) -> List[Dict]:
     """Main function to compress contexts for multiple questions in batches."""
+    if not questions_data:
+        return []
+
     # Initialize the compressor
     compressor = QueryAwareCompressor(
         model=model,
@@ -244,7 +258,10 @@ def compress_contexts_batch(
         device=device,
         hard_gate=hard_gate,
         spacy=nlp,
-        strategy_name=DEFAULT_COMPRESS_STRATEGY,
+        strategy_name=compress_strategy,
+        recall_min_keep_ratio=recall_min_keep_ratio,
+        recall_max_keep_ratio=recall_max_keep_ratio,
+        recall_min_keep=recall_min_keep,
     )
     all_results = []
 
@@ -309,6 +326,10 @@ def main():
     parser.add_argument('--t_doc', type=float, default=DEFAULT_T_DOC, help='DocFirst document probability threshold')
     parser.add_argument('--min_delta', type=float, default=DEFAULT_MIN_DELTA, help='Minimum sentence delta for compression')
     parser.add_argument('--hard_gate', action='store_true', help='Disable DocFirst soft rescue gate')
+    parser.add_argument('--compress_strategy', choices=STRATEGY_CHOICES, default=DEFAULT_COMPRESS_STRATEGY)
+    parser.add_argument('--recall_min_keep_ratio', type=float, default=DEFAULT_RECALL_MIN_KEEP_RATIO)
+    parser.add_argument('--recall_max_keep_ratio', type=float, default=DEFAULT_RECALL_MAX_KEEP_RATIO)
+    parser.add_argument('--recall_min_keep', type=int, default=DEFAULT_RECALL_MIN_KEEP)
 
     args = parser.parse_args()
 
@@ -316,22 +337,44 @@ def main():
     print(f"Using device: {device}")
 
     # Load tokenizer
-    tokenizer_path = args.model_path
-    print(f"Loading tokenizer from: {tokenizer_path}")
+    print(f"Loading tokenizer from: {args.model_path}")
     try:
         config_path = os.path.join(args.model_path, "custom_config.json")
         with open(config_path, "r") as f:
             model_config = json.load(f)
-        base_model_name = model_config["model_name"]
-        tokenizer = AutoTokenizer.from_pretrained(base_model_name)
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(args.model_path, use_fast=True)
+        except Exception:
+            base_model_name = model_config["model_name"]
+            tokenizer = AutoTokenizer.from_pretrained(base_model_name, use_fast=True)
+
+        if model_config.get("model_variant", "legacy") == "amortized" and not tokenizer.is_fast:
+            raise ValueError(
+                "Amortized checkpoints require a fast tokenizer with offset mappings."
+            )
     except Exception as e:
         print(f"Error loading tokenizer: {e}. Ensure tokenizer files are present and config is correct.")
         raise e
     # Load model
     try:
-        model = TextProbNet.from_pretrained(args.model_path, num_pooling_heads=8)
-        model_arch_name = model.__class__.__name__
-        print(f"Model loaded successfully: {model_arch_name}")
+        model = None
+        load_errors = []
+        attn_candidates = ["flash_attention_2", "sdpa", "eager"] if device.type == "cuda" else ["eager"]
+        for attn_impl in attn_candidates:
+            try:
+                model = TextProbNet.from_pretrained(
+                    args.model_path,
+                    num_pooling_heads=model_config.get("num_pooling_heads", 8),
+                    attn_implementation=attn_impl,
+                )
+                print(f"Model loaded successfully: {model.__class__.__name__} with attn_implementation={attn_impl}")
+                break
+            except Exception as exc:
+                load_errors.append((attn_impl, str(exc)))
+                print(f"Model load failed with attn_implementation={attn_impl}: {exc}")
+
+        if model is None:
+            raise RuntimeError(f"Could not load model with attention candidates: {load_errors}")
         model.to(device)
         model.eval()
     except Exception as e:
@@ -358,6 +401,10 @@ def main():
         t_doc=args.t_doc,
         min_delta=args.min_delta,
         hard_gate=args.hard_gate,
+        compress_strategy=args.compress_strategy,
+        recall_min_keep_ratio=args.recall_min_keep_ratio,
+        recall_max_keep_ratio=args.recall_max_keep_ratio,
+        recall_min_keep=args.recall_min_keep,
     )
 
     # Save output

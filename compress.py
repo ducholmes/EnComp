@@ -72,7 +72,7 @@ class QueryAwareCompressor:
 
     def compress(
         self,
-        batch_data: List[Tuple[str, List[str]]],
+        batch_data: List[Tuple[str, List[dict]]],
         infer_bs: int = 24,
     ) -> List[List[dict]]:
         """
@@ -195,6 +195,10 @@ class QueryAwareCompressor:
 
             return final_compressed_data
 
+        final_compressed_data = [
+            [None for _ in paragraphs]
+            for _, paragraphs in batch_data
+        ]
         all_texts_to_tokenize = []
         # Maps a flat index in all_texts_to_tokenize back to its origin.
         # Format: (batch_item_idx, paragraph_idx, context_type, original_sentences, original_paragraph_data)
@@ -211,6 +215,10 @@ class QueryAwareCompressor:
                 n_sentences = len(sentences)
 
                 if n_sentences == 0:
+                    final_compressed_data[batch_item_idx][paragraph_idx] = {
+                        **paragraph_data,
+                        'text': "",
+                    }
                     continue
                 
                 # Add the full context (for p0 and s0)
@@ -225,7 +233,7 @@ class QueryAwareCompressor:
                     batch_map.append((batch_item_idx, paragraph_idx, sent_idx + 1, sentences, paragraph_data))
 
         if not all_texts_to_tokenize:
-            return [[{**paragraph_data, 'text': ""} for paragraph_data in paragraphs] for _, paragraphs in batch_data]
+            return final_compressed_data
 
         # --- Perform Model Inference ---
         # print(f"Tokenizing and running inference on {len(all_texts_to_tokenize)} sequences...")
@@ -246,7 +254,7 @@ class QueryAwareCompressor:
                     scores = model_output[0] if isinstance(model_output, (list, tuple)) else model_output
                 all_scores.append(scores.cpu().float())
         
-        batched_scores = torch.cat(all_scores, dim=0).tolist()
+        batched_scores = torch.cat(all_scores, dim=0).reshape(-1).tolist()
 
         # --- Reconstruct scores and deltas for each paragraph ---
         scores_by_paragraph = {} # Key: (batch_item_idx, paragraph_idx), Value: {context_type: score}
@@ -307,11 +315,15 @@ class QueryAwareCompressor:
             results = list(executor.map(process_paragraph, processing_args))
         
         # Organize results back into the correct structure
-        final_compressed_data = [[] for _ in batch_data]
         for batch_item_idx, paragraph_idx, compressed_paragraph in results:
-            # Ensure list is correct size before assignment
-            while len(final_compressed_data[batch_item_idx]) <= paragraph_idx:
-                final_compressed_data[batch_item_idx].append({})
             final_compressed_data[batch_item_idx][paragraph_idx] = compressed_paragraph
+
+        for batch_item_idx, (_, paragraphs) in enumerate(batch_data):
+            for paragraph_idx, paragraph_data in enumerate(paragraphs):
+                if final_compressed_data[batch_item_idx][paragraph_idx] is None:
+                    final_compressed_data[batch_item_idx][paragraph_idx] = {
+                        **paragraph_data,
+                        'text': "",
+                    }
 
         return final_compressed_data

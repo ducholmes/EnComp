@@ -39,7 +39,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "true"
 MAX_OUT_LENGTH = 512
 MAX_IN_LENGTH = 10240
 PREPROCESS_WORKERS_ENV = "END2END_PREPROCESS_WORKERS"
-DEFAULT_PREPROCESS_WORKER_CAP = 32
+DEFAULT_PREPROCESS_WORKER_CAP = 16
 
 
 def parse_visible_cuda_devices(raw_value: Optional[str]) -> Optional[List[str]]:
@@ -141,24 +141,33 @@ nlp = load_spacy_pipeline(
 )
 
 def preprocess_single_question(question_data_with_k):
-        """Preprocess contexts for a single question. Used for parallel processing."""
-        question_data, k = question_data_with_k
+    """Preprocess contexts for a single question. Used for parallel processing."""
+    question_data, k = question_data_with_k
 
-        local_nlp = load_spacy_pipeline(
-            preferred_models=["en_core_web_md", "en_core_web_sm"],
-            exclude=SPACY_EXCLUDE,
-        )
-        return preprocess_contexts(question_data, k, local_nlp)
+    local_nlp = load_spacy_pipeline(
+        preferred_models=["en_core_web_md", "en_core_web_sm"],
+        exclude=SPACY_EXCLUDE,
+    )
+    return preprocess_contexts(question_data, k, local_nlp)
 
 class EndToEndPipeline:
-    def __init__(self, compressor_model_path: str, reader_model_name: str = None, 
-                 k: int = 10, t_doc: float = DEFAULT_T_DOC, min_delta: float = DEFAULT_MIN_DELTA,
-                 reader_batch_size: int = 8, use_auto_dtype: bool = False,
-                 api_model: str = None, use_raw: bool = False, hard_gate: bool = DEFAULT_HARD_GATE,
-                 compress_strategy: str = DEFAULT_COMPRESS_STRATEGY,
-                 recall_min_keep_ratio: float = DEFAULT_RECALL_MIN_KEEP_RATIO,
-                 recall_max_keep_ratio: float = DEFAULT_RECALL_MAX_KEEP_RATIO,
-                 recall_min_keep: int = DEFAULT_RECALL_MIN_KEEP):
+    def __init__(
+        self,
+        compressor_model_path: Optional[str] = None,
+        reader_model_name: str = None,
+        k: int = 10,
+        t_doc: float = DEFAULT_T_DOC,
+        min_delta: float = DEFAULT_MIN_DELTA,
+        reader_batch_size: int = 8,
+        use_auto_dtype: bool = False,
+        api_model: str = None,
+        use_raw: bool = False,
+        hard_gate: bool = DEFAULT_HARD_GATE,
+        compress_strategy: str = DEFAULT_COMPRESS_STRATEGY,
+        recall_min_keep_ratio: float = DEFAULT_RECALL_MIN_KEEP_RATIO,
+        recall_max_keep_ratio: float = DEFAULT_RECALL_MAX_KEEP_RATIO,
+        recall_min_keep: int = DEFAULT_RECALL_MIN_KEEP,
+    ):
         self.k = k
         self.reader_batch_size = reader_batch_size  # Used as batch size for local model OR thread count for API
         self.use_api = api_model is not None
@@ -210,12 +219,24 @@ class EndToEndPipeline:
         
         # Load compressor model and tokenizer only if not using raw mode
         if not self.use_raw:
+            if not compressor_model_path:
+                raise ValueError("--compressor_model_path is required unless --raw is set")
+
             print("Loading compressor model...")
             config_path = os.path.join(compressor_model_path, "custom_config.json")
             with open(config_path, "r") as f:
                 model_config = json.load(f)
 
-            self.compressor_tokenizer = AutoTokenizer.from_pretrained(compressor_model_path)
+            try:
+                self.compressor_tokenizer = AutoTokenizer.from_pretrained(
+                    compressor_model_path,
+                    use_fast=True,
+                )
+            except Exception:
+                self.compressor_tokenizer = AutoTokenizer.from_pretrained(
+                    model_config["model_name"],
+                    use_fast=True,
+                )
             if model_config.get("model_variant", "legacy") == "amortized" and not self.compressor_tokenizer.is_fast:
                 raise ValueError(
                     "Amortized checkpoints require a fast tokenizer with offset mappings. "
@@ -556,7 +577,7 @@ class EndToEndPipeline:
 def main():
     parser = argparse.ArgumentParser(description='End-to-End Query-Aware Compression and Reading Pipeline')
     parser.add_argument('--input', '-i', required=True, help='Input JSON file')
-    parser.add_argument('--compressor_model_path', '-cm', required=True, help='Path to the compressor model directory')
+    parser.add_argument('--compressor_model_path', '-cm', help='Path to the compressor model directory; required unless --raw is set')
     parser.add_argument('--reader_model_name', '-rm', default="meta-llama/Meta-Llama-3.1-8B-Instruct")
     parser.add_argument('--batch_size', '-b', type=int, default=16, help='Number of queries to process per batch')
     parser.add_argument('--k', '-k', type=int, default=5, help='Top k contexts to process')
@@ -578,6 +599,8 @@ def main():
     # Validate arguments
     if args.api is None and args.reader_model_name is None:
         parser.error("Either --reader_model_name or --api must be provided")
+    if not args.raw and not args.compressor_model_path:
+        parser.error("--compressor_model_path is required unless --raw is set")
 
     # Initialize pipeline
     pipeline = EndToEndPipeline(
