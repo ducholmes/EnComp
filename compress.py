@@ -6,7 +6,11 @@ from typing import List, Tuple
 from spacy.language import Language
 from tqdm import tqdm
 from amortized_data import build_amortized_student_batch
-from infer_m3_a import DocFirstInferenceStrategy, AdaptiveThresholdStrategy
+from infer_m3_a import (
+    AdaptiveThresholdStrategy,
+    DocFirstInferenceStrategy,
+    RecallAdaptiveThresholdStrategy,
+)
 
 MAX_LENGTH = 2048
 
@@ -27,7 +31,11 @@ class QueryAwareCompressor:
         min_delta_threshold: float,
         device: torch.device,
         hard_gate: bool = True,
-        spacy: Language = None
+        spacy: Language = None,
+        strategy_name: str = "adaptive",
+        recall_min_keep_ratio: float = 0.20,
+        recall_max_keep_ratio: float = 0.50,
+        recall_min_keep: int = 1,
     ):
         """
         Initializes the compressor with a pre-loaded model and inference hyperparameters.
@@ -39,13 +47,28 @@ class QueryAwareCompressor:
             min_delta_threshold (float): The minimum delta for the AdaptiveThresholdStrategy.
             device (torch.device): The device to run inference on (e.g., torch.device("cuda:0")).
             hard_gate (bool): If True, disables the soft-gating in DocFirstInferenceStrategy.
+            strategy_name (str): Sentence selector name: "adaptive" or "recall_adaptive".
         """
         self.model = model.to(device).eval()
         self.tokenizer = tokenizer
         self.device = device
         
         # Initialize the two-stage inference strategy
-        base_strategy = AdaptiveThresholdStrategy(min_delta_threshold=min_delta_threshold)
+        if strategy_name == "adaptive":
+            base_strategy = AdaptiveThresholdStrategy(min_delta_threshold=min_delta_threshold)
+        elif strategy_name == "recall_adaptive":
+            base_strategy = RecallAdaptiveThresholdStrategy(
+                min_delta_threshold=min_delta_threshold,
+                min_keep_ratio=recall_min_keep_ratio,
+                max_keep_ratio=recall_max_keep_ratio,
+                min_keep=recall_min_keep,
+            )
+        else:
+            raise ValueError(
+                f"Unknown compression strategy: {strategy_name}. "
+                "Available: adaptive, recall_adaptive."
+            )
+
         self.inference_strategy = DocFirstInferenceStrategy(
             base_strategy=base_strategy,
             T_doc=t_doc,
@@ -54,7 +77,7 @@ class QueryAwareCompressor:
         
         # Load spaCy for sentence splitting
         self.nlp = spacy
-        print("QueryAwareCompressor initialized successfully.")
+        print(f"QueryAwareCompressor initialized successfully (strategy={strategy_name}).")
 
     def compress(
         self,

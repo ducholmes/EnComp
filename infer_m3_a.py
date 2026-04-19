@@ -119,6 +119,80 @@ class AdaptiveThresholdStrategy(InferenceStrategy):
         return predictions
 
 
+class RecallAdaptiveThresholdStrategy(InferenceStrategy):
+    """Recall-oriented positive-delta thresholding with minimum retention.
+
+    This avoids the legacy largest-gap cutoff, which can prune useful mid-ranked
+    evidence when amortized sentence deltas are smoothly distributed.
+    """
+
+    def __init__(
+        self,
+        min_delta_threshold: float = 0.05,
+        min_keep_ratio: float = 0.20,
+        max_keep_ratio: float = 0.50,
+        min_keep: int = 1,
+    ):
+        if min_delta_threshold < 0:
+            raise ValueError("min_delta_threshold must be non-negative.")
+        if min_keep_ratio < 0:
+            raise ValueError("min_keep_ratio must be non-negative.")
+        if max_keep_ratio <= 0:
+            raise ValueError("max_keep_ratio must be positive.")
+        if min_keep < 0:
+            raise ValueError("min_keep must be non-negative.")
+
+        self.min_delta_threshold = min_delta_threshold
+        self.min_keep_ratio = min_keep_ratio
+        self.max_keep_ratio = max_keep_ratio
+        self.min_keep = min_keep
+
+    def predict_critical_sentences(
+        self,
+        deltas: Dict[int, float],
+        min_positive_delta: float = 0.0,
+        **kwargs,
+    ) -> List[str]:
+        if not deltas:
+            return []
+
+        n_sentences = len(deltas)
+        predictions = ["no"] * n_sentences
+        positive_candidates = sorted(
+            [
+                (sent_idx, delta)
+                for sent_idx, delta in deltas.items()
+                if delta > min_positive_delta
+            ],
+            key=lambda item: item[1],
+            reverse=True,
+        )
+        if not positive_candidates:
+            return predictions
+
+        min_keep_count = max(self.min_keep, int(np.ceil(n_sentences * self.min_keep_ratio)))
+        min_keep_count = min(len(positive_candidates), min_keep_count)
+        max_keep_count = max(min_keep_count, int(np.ceil(n_sentences * self.max_keep_ratio)))
+        max_keep_count = min(len(positive_candidates), max_keep_count)
+
+        threshold = max(self.min_delta_threshold, min_positive_delta)
+        selected = [
+            (sent_idx, delta)
+            for sent_idx, delta in positive_candidates
+            if delta >= threshold
+        ]
+
+        if len(selected) < min_keep_count:
+            selected = positive_candidates[:min_keep_count]
+        if len(selected) > max_keep_count:
+            selected = selected[:max_keep_count]
+
+        for sent_idx, _ in selected:
+            predictions[sent_idx] = "yes"
+
+        return predictions
+
+
 class NormAbsAdaptiveThreshStrategy(InferenceStrategy):
     """Adaptive threshold using delta normalized by abs(p0)"""
 

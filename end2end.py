@@ -144,13 +144,18 @@ class EndToEndPipeline:
     def __init__(self, compressor_model_path: str, reader_model_name: str = None, 
                  k: int = 10, t_doc: float = 0.12, min_delta: float = 0.01,
                  reader_batch_size: int = 8, use_auto_dtype: bool = False,
-                 api_model: str = None, use_raw: bool = False, hard_gate: bool = True):
+                 api_model: str = None, use_raw: bool = False, hard_gate: bool = True,
+                 compress_strategy: str = "adaptive",
+                 recall_min_keep_ratio: float = 0.20,
+                 recall_max_keep_ratio: float = 0.50,
+                 recall_min_keep: int = 1):
         self.k = k
         self.reader_batch_size = reader_batch_size  # Used as batch size for local model OR thread count for API
         self.use_api = api_model is not None
         self.api_model = api_model
         self.use_raw = use_raw  # Skip compression if True
         self.hard_gate = hard_gate
+        self.compress_strategy = compress_strategy
         self.cuda_visible_devices_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
         self.cuda_visible_devices = parse_visible_cuda_devices(self.cuda_visible_devices_raw)
         
@@ -186,8 +191,11 @@ class EndToEndPipeline:
         print(f"Compression mode: {'DISABLED (raw contexts)' if self.use_raw else 'ENABLED'}")
         if not self.use_raw:
             print(
-                f"Compression strategy: DocFirstAdaptive "
-                f"(t_doc={t_doc}, min_delta={min_delta}, hard_gate={hard_gate})"
+                f"Compression strategy: DocFirst/{compress_strategy} "
+                f"(t_doc={t_doc}, min_delta={min_delta}, hard_gate={hard_gate}, "
+                f"recall_min_keep_ratio={recall_min_keep_ratio}, "
+                f"recall_max_keep_ratio={recall_max_keep_ratio}, "
+                f"recall_min_keep={recall_min_keep})"
             )
         
         # Load compressor model and tokenizer only if not using raw mode
@@ -240,7 +248,11 @@ class EndToEndPipeline:
                 min_delta_threshold=min_delta,
                 device=self.device,
                 hard_gate=hard_gate,
-                spacy=nlp
+                spacy=nlp,
+                strategy_name=compress_strategy,
+                recall_min_keep_ratio=recall_min_keep_ratio,
+                recall_max_keep_ratio=recall_max_keep_ratio,
+                recall_min_keep=recall_min_keep,
             )
         else:
             print("Skipping compressor model loading (raw mode enabled)")
@@ -542,6 +554,10 @@ def main():
     parser.add_argument('--t_doc', type=float, default=0.12, help='t_doc for document compression')
     parser.add_argument('--min_delta', type=float, default=0.01, help='Minimum delta for compression')
     parser.add_argument('--soft_gate', action='store_true', help='Enable DocFirst soft rescue gate instead of hard document gate')
+    parser.add_argument('--compress_strategy', choices=["adaptive", "recall_adaptive"], default="adaptive")
+    parser.add_argument('--recall_min_keep_ratio', type=float, default=0.20)
+    parser.add_argument('--recall_max_keep_ratio', type=float, default=0.50)
+    parser.add_argument('--recall_min_keep', type=int, default=1)
     parser.add_argument('--auto_dtype', '-ad', action='store_true', help='Use torch_dtype="auto" for reader model loading')
     parser.add_argument('--api', '-api', type=str, default=None, help='Vertex AI model name. If set, uses API instead of local')
     parser.add_argument('--raw', action='store_true', help='Skip compression and use raw contexts for baseline comparison')
@@ -564,6 +580,10 @@ def main():
         api_model=args.api,
         use_raw=args.raw,
         hard_gate=not args.soft_gate,
+        compress_strategy=args.compress_strategy,
+        recall_min_keep_ratio=args.recall_min_keep_ratio,
+        recall_max_keep_ratio=args.recall_max_keep_ratio,
+        recall_min_keep=args.recall_min_keep,
     )
 
     # Load input data

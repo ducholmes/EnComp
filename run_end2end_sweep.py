@@ -28,8 +28,12 @@ DEFAULT_BATCH_SIZES = (4, 8)
 DEFAULT_GPU_IDS = ("7", "6", "5", "4")
 FIXED_K = 5
 FIXED_T_DOC = 0.05
-FIXED_MIN_DELTA = 0.005
+FIXED_MIN_DELTA = 0.05
 FIXED_HARD_GATE = False
+FIXED_COMPRESS_STRATEGY = "recall_adaptive"
+FIXED_RECALL_MIN_KEEP_RATIO = 0.20
+FIXED_RECALL_MAX_KEEP_RATIO = 0.50
+FIXED_RECALL_MIN_KEEP = 1
 CHECKPOINT_REQUIRED_FILES = ("custom_config.json", "pytorch_model.bin")
 REQUIRED_METRIC_KEYS = ("total_questions", "exact_match_pct", "f1_pct")
 
@@ -49,7 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Evaluate every runnable checkpoint under saved/ on HotpotQA, 2Wiki, and NQ dev "
-            "with k=5, t_doc=0.05, min_delta=0.005, soft gate, and batch sizes 4 and 8 "
+            "with k=5, t_doc=0.05, recall-adaptive compression, soft gate, and batch sizes 4 and 8 "
             "(reader_batch_size is forced to match batch_size)."
         )
     )
@@ -258,6 +262,14 @@ def run_end2end_once(
         str(FIXED_T_DOC),
         "--min_delta",
         str(FIXED_MIN_DELTA),
+        "--compress_strategy",
+        FIXED_COMPRESS_STRATEGY,
+        "--recall_min_keep_ratio",
+        str(FIXED_RECALL_MIN_KEEP_RATIO),
+        "--recall_max_keep_ratio",
+        str(FIXED_RECALL_MAX_KEEP_RATIO),
+        "--recall_min_keep",
+        str(FIXED_RECALL_MIN_KEEP),
     ]
     if not FIXED_HARD_GATE:
         cmd.append("--soft_gate")
@@ -278,6 +290,10 @@ def run_end2end_once(
         log_file.write(f"# t_doc={FIXED_T_DOC}\n")
         log_file.write(f"# min_delta={FIXED_MIN_DELTA}\n")
         log_file.write(f"# hard_gate={FIXED_HARD_GATE}\n")
+        log_file.write(f"# compress_strategy={FIXED_COMPRESS_STRATEGY}\n")
+        log_file.write(f"# recall_min_keep_ratio={FIXED_RECALL_MIN_KEEP_RATIO}\n")
+        log_file.write(f"# recall_max_keep_ratio={FIXED_RECALL_MAX_KEEP_RATIO}\n")
+        log_file.write(f"# recall_min_keep={FIXED_RECALL_MIN_KEEP}\n")
         log_file.write(f"# started_at={started_at}\n\n")
         log_file.flush()
 
@@ -310,6 +326,10 @@ def run_end2end_once(
         "t_doc": FIXED_T_DOC,
         "min_delta": FIXED_MIN_DELTA,
         "hard_gate": FIXED_HARD_GATE,
+        "compress_strategy": FIXED_COMPRESS_STRATEGY,
+        "recall_min_keep_ratio": FIXED_RECALL_MIN_KEEP_RATIO,
+        "recall_max_keep_ratio": FIXED_RECALL_MAX_KEEP_RATIO,
+        "recall_min_keep": FIXED_RECALL_MIN_KEEP,
         "gpu_id": str(gpu_id),
         "command": cmd,
         "command_shell": shell_join(cmd),
@@ -370,6 +390,10 @@ def build_checkpoint_payload(
             "t_doc": FIXED_T_DOC,
             "min_delta": FIXED_MIN_DELTA,
             "hard_gate": FIXED_HARD_GATE,
+            "compress_strategy": FIXED_COMPRESS_STRATEGY,
+            "recall_min_keep_ratio": FIXED_RECALL_MIN_KEEP_RATIO,
+            "recall_max_keep_ratio": FIXED_RECALL_MAX_KEEP_RATIO,
+            "recall_min_keep": FIXED_RECALL_MIN_KEEP,
             "gpu_id": str(gpu_id),
         },
         "runs": [],
@@ -646,6 +670,10 @@ def main() -> None:
     print(f"Fixed t_doc: {FIXED_T_DOC}")
     print(f"Fixed min_delta: {FIXED_MIN_DELTA}")
     print(f"Fixed hard_gate: {FIXED_HARD_GATE}")
+    print(f"Fixed compress_strategy: {FIXED_COMPRESS_STRATEGY}")
+    print(f"Fixed recall_min_keep_ratio: {FIXED_RECALL_MIN_KEEP_RATIO}")
+    print(f"Fixed recall_max_keep_ratio: {FIXED_RECALL_MAX_KEEP_RATIO}")
+    print(f"Fixed recall_min_keep: {FIXED_RECALL_MIN_KEEP}")
     print(f"Batch sizes: {', '.join(str(batch_size) for batch_size in batch_sizes)}")
     print(
         "Datasets: "
