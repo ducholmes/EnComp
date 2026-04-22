@@ -6,6 +6,8 @@ from typing import List, Dict, Any
 import json
 import random # Added for sampling
 
+from amortized_data import build_title_context_text, resolve_example_title
+
 # Define the maximum number of sentences to process for removal per example
 MAX_SENTS_FOR_REMOVAL = 42
 
@@ -49,6 +51,7 @@ class SentImpSet(Dataset):
         return {
             "example_id": example_id,
             "question": question,
+            "title": resolve_example_title(example),
             "full_context": example["full_context"],
             "sentence_texts": sentence_texts, # List of original sentence strings
             "labels": labels,  # List of original numerical labels [0, 1]
@@ -68,7 +71,7 @@ def collate_fn_sent_imp(
     - Always generates 1 sequence for (query, full_context).
     - If N > MAX_SENTS_FOR_REMOVAL (e.g., 25), it samples up to MAX_SENTS_FOR_REMOVAL sentences
       for removal, prioritizing critical sentences.
-    - For each selected sentence_i for removal, generates (query, full_context \setminus sentence_i).
+    - For each selected sentence_i for removal, generates (query, full_context minus sentence_i).
     - Batches them together and includes tracking information.
     """
     texts_to_tokenize = []
@@ -79,6 +82,7 @@ def collate_fn_sent_imp(
     for example in batch_of_examples:
         example_id = example["example_id"]
         q = example["question"]
+        title = example.get("title", "")
         original_sentence_texts = example["sentence_texts"] # List of all sentence strings
         original_labels = example["labels"]                 # List of all labels for these sentences
         n_original_sentences = len(original_sentence_texts)
@@ -127,7 +131,9 @@ def collate_fn_sent_imp(
         
         # 1. Input 0: (query, full_context) - Always included
         full_context_txt = example["full_context"]
-        texts_to_tokenize.append((q, full_context_txt))
+        texts_to_tokenize.append(
+            (q, build_title_context_text(title, full_context_txt, tokenizer=tokenizer)[0])
+        )
         origin_ids.append(example_id)
         context_indices.append(0)  # 0 indicates full context
 
@@ -149,7 +155,9 @@ def collate_fn_sent_imp(
             ctx_minus_i = "\n".join([line for line in ctx_minus_i.splitlines() if line.strip()])
             ctx_minus_i = ctx_minus_i.strip()
             
-            texts_to_tokenize.append((q, ctx_minus_i))
+            texts_to_tokenize.append(
+                (q, build_title_context_text(title, ctx_minus_i, tokenizer=tokenizer)[0])
+            )
             origin_ids.append(example_id)
             # IMPORTANT: context_indices must refer to the *original index* of the removed sentence
             context_indices.append(original_idx + 1)
@@ -286,4 +294,3 @@ if __name__ == "__main__":
                  assert num_removal_seqs == 0, f"Ex {ex_id_in_batch}: Expected 0 removal seqs for N=0, got {num_removal_seqs}"
         print("-" * 20)
     print("\nCollate function test finished.")
-

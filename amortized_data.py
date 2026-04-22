@@ -36,11 +36,46 @@ class AmortizedSentImpSet(Dataset):
         return {
             "example_id": idx,
             "question": example["question"],
+            "title": resolve_example_title(example),
             "full_context": example["full_context"],
             "sentence_texts": sentence_texts,
             "sentence_count": len(sentence_texts),
             "labels": labels,
         }
+
+
+def normalize_title_value(title: Any) -> str:
+    if title is None:
+        return ""
+    if isinstance(title, str):
+        return title.strip()
+    if isinstance(title, (list, tuple)):
+        return "; ".join(str(item).strip() for item in title if str(item).strip())
+    return str(title).strip()
+
+
+def resolve_example_title(example: Dict[str, Any]) -> str:
+    title = normalize_title_value(example.get("title"))
+    if not title:
+        title = normalize_title_value(example.get("titles"))
+    return title
+
+
+def build_title_context_text(
+    title: Any,
+    full_context: str,
+    tokenizer: Optional[PreTrainedTokenizerBase] = None,
+) -> Tuple[str, int]:
+    """Return title-conditioned context text and the char offset of context tokens."""
+    context_text = full_context or ""
+    title_text = normalize_title_value(title)
+    if not title_text:
+        return context_text, 0
+
+    sep_token = getattr(tokenizer, "sep_token", None) if tokenizer is not None else None
+    separator = f" {sep_token} " if sep_token else "\n"
+    prefix = f"{title_text}{separator}"
+    return f"{prefix}{context_text}", len(prefix)
 
 
 def normalize_removed_context(text: str) -> str:
@@ -158,14 +193,20 @@ def tokenize_amortized_example(
     sentence_texts: Sequence[str],
     tokenizer: PreTrainedTokenizerBase,
     max_length: int,
+    title: Any = "",
 ) -> Dict[str, Any]:
     if not tokenizer.is_fast:
         raise ValueError("The amortized scorer requires a fast tokenizer with offset mappings.")
 
     sentence_spans = find_sentence_spans(full_context, sentence_texts)
+    tokenized_context, context_char_offset = build_title_context_text(
+        title=title,
+        full_context=full_context,
+        tokenizer=tokenizer,
+    )
     batch_encoding = tokenizer(
         question,
-        full_context,
+        tokenized_context,
         truncation=True,
         max_length=max_length,
         return_offsets_mapping=True,
@@ -195,6 +236,8 @@ def tokenize_amortized_example(
             continue
 
         sent_start, sent_end = span
+        sent_start += context_char_offset
+        sent_end += context_char_offset
         for token_idx in context_token_indices:
             tok_start, tok_end = offsets[token_idx]
             if tok_end > sent_start and tok_start < sent_end:
@@ -239,6 +282,7 @@ def build_amortized_student_batch(
             sentence_texts=example["sentence_texts"],
             tokenizer=tokenizer,
             max_length=max_length,
+            title=resolve_example_title(example),
         )
         labels_tensor = torch.tensor(example["labels"], dtype=torch.long)
         sentence_exists_mask = torch.ones(labels_tensor.size(0), dtype=torch.bool)
@@ -317,11 +361,14 @@ def build_teacher_variant_batch(
 
     for example in batch_of_examples:
         question = example["question"]
+        title = resolve_example_title(example)
         full_context = example["full_context"]
         sentence_texts = example["sentence_texts"]
         sentence_spans = find_sentence_spans(full_context, sentence_texts)
 
-        teacher_texts.append((question, full_context))
+        teacher_texts.append(
+            (question, build_title_context_text(title, full_context, tokenizer=tokenizer)[0])
+        )
         teacher_origin_ids.append(example["example_id"])
         teacher_context_indices.append(0)
 
@@ -338,7 +385,10 @@ def build_teacher_variant_batch(
                 span=sentence_spans[original_idx] if original_idx < len(sentence_spans) else None,
             )
 
-            teacher_texts.append((question, redacted_context if redacted_context else full_context))
+            teacher_context = redacted_context if redacted_context else full_context
+            teacher_texts.append(
+                (question, build_title_context_text(title, teacher_context, tokenizer=tokenizer)[0])
+            )
             teacher_origin_ids.append(example["example_id"])
             teacher_context_indices.append(original_idx + 1)
 

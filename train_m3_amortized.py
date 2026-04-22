@@ -30,8 +30,8 @@ SENTENCE_BUCKET_ORDER = ("under_3", "3_8", "9_15", "16_plus")
 SENTENCE_BUCKET_WEIGHTS = {
     "under_3": 1.0,
     "3_8": 1.0,
-    "9_15": 1.8,
-    "16_plus": 1.2,
+    "9_15": 1.2,
+    "16_plus": 1.1,
 }
 
 
@@ -463,7 +463,9 @@ def train(args):
         print(f"Using AMP dtype: {amp_dtype}")
 
     print(f"Loading tokenizer: {args.model_name}")
-    tokenizer = AutoTokenizer.from_pretrained(args.model_name)
+    tokenizer = AutoTokenizer.from_pretrained(args.model_name, use_fast=True)
+    if not tokenizer.is_fast:
+        raise ValueError("Amortized training requires a fast tokenizer with offset mappings.")
 
     print(f"Loading data from: {args.data_path}")
     with open(args.data_path, "r", encoding="utf-8") as f:
@@ -721,7 +723,7 @@ if __name__ == "__main__":
     parser.add_argument("--saved_models", type=str, default="saved_amortized", help="Directory to save model checkpoints.")
     parser.add_argument("--split_seed", type=int, default=24, help="Random seed used to shuffle the JSON records before the train/validation split.")
     parser.add_argument("--max_seq_length", type=int, default=3072, help="Maximum sequence length.")
-    parser.add_argument("--max_sents_for_removal", type=int, default=70, help="Maximum number of teacher redactions per example.")
+    parser.add_argument("--max_sents_for_removal", type=int, default=60, help="Maximum number of teacher redactions per example.")
     parser.add_argument("--model_name", type=str, default="answerdotai/ModernBERT-large", help="Base HuggingFace model.")
     parser.add_argument("--num_pooling_heads", type=int, default=8, help="Number of pooling heads.")
     parser.add_argument("--dropout_rate", type=float, default=0.1, help="Dropout rate for custom heads.")

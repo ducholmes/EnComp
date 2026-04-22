@@ -5,7 +5,11 @@ from transformers import AutoTokenizer
 from typing import List, Tuple
 from spacy.language import Language
 from tqdm import tqdm
-from amortized_data import build_amortized_student_batch
+from amortized_data import (
+    build_amortized_student_batch,
+    build_title_context_text,
+    resolve_example_title,
+)
 from infer_m3 import (
     DEFAULT_COMPRESS_STRATEGY,
     DEFAULT_HARD_GATE,
@@ -117,6 +121,7 @@ class QueryAwareCompressor:
                         {
                             "example_id": len(inference_examples),
                             "question": question,
+                            "title": resolve_example_title(paragraph_data),
                             "full_context": paragraph_text,
                             "sentence_texts": sentences,
                             "sentence_count": len(sentences),
@@ -210,6 +215,7 @@ class QueryAwareCompressor:
             for paragraph_idx, paragraph_data in enumerate(paragraphs):
                 # Decompose paragraph into sentences
                 paragraph_text = paragraph_data['text']
+                title = resolve_example_title(paragraph_data)
                 doc = self.nlp(paragraph_text)
                 sentences = [sent.text.strip() for sent in doc.sents if sent.text.strip()]
                 n_sentences = len(sentences)
@@ -222,14 +228,19 @@ class QueryAwareCompressor:
                     continue
                 
                 # Add the full context (for p0 and s0)
-                all_texts_to_tokenize.append((question, paragraph_text))
+                all_texts_to_tokenize.append(
+                    (question, build_title_context_text(title, paragraph_text, tokenizer=self.tokenizer)[0])
+                )
                 batch_map.append((batch_item_idx, paragraph_idx, 0, sentences, paragraph_data))
 
                 # Add contexts with each sentence removed (for s_i)
                 for sent_idx in range(n_sentences):
                     removed_sent = sentences[sent_idx]
                     ctx_minus_i = paragraph_text.replace(removed_sent, "").replace("  ", " ").strip()
-                    all_texts_to_tokenize.append((question, ctx_minus_i if ctx_minus_i else paragraph_text))
+                    context_for_score = ctx_minus_i if ctx_minus_i else paragraph_text
+                    all_texts_to_tokenize.append(
+                        (question, build_title_context_text(title, context_for_score, tokenizer=self.tokenizer)[0])
+                    )
                     batch_map.append((batch_item_idx, paragraph_idx, sent_idx + 1, sentences, paragraph_data))
 
         if not all_texts_to_tokenize:

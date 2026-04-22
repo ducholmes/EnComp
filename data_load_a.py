@@ -6,6 +6,8 @@ import functools
 from typing import List, Dict, Any
 import random
 
+from amortized_data import build_title_context_text, resolve_example_title
+
 SEED_NUM = 42  # Set a fixed seed for reproducibility
 random.seed(SEED_NUM)
 rng = random.Random(SEED_NUM)
@@ -76,6 +78,7 @@ class SentImpSet(Dataset):
         return {
             "example_id": example_id,
             "question": question,
+            "title": resolve_example_title(example),
             "full_context": example["full_context"],
             "sentence_texts": sentence_texts, # List of original sentence strings
             "labels": labels,  # List of original numerical labels [0, 1]
@@ -185,7 +188,7 @@ def collate_fn_sent_imp(
     - Always generates 1 sequence for (query, full_context).
     - If N > MAX_SENTS_FOR_REMOVAL (e.g., 25), it samples up to MAX_SENTS_FOR_REMOVAL sentences
       for removal, prioritizing critical sentences.
-    - For each selected sentence_i for removal, generates (query, full_context \setminus sentence_i).
+    - For each selected sentence_i for removal, generates (query, full_context minus sentence_i).
     - Applies data augmentation to prevent position memorization.
     - Batches them together and includes tracking information.
     """
@@ -197,6 +200,7 @@ def collate_fn_sent_imp(
     for example in batch_of_examples:
         example_id = example["example_id"]
         q = example["question"]
+        title = example.get("title", "")
         original_sentence_texts = example["sentence_texts"] # List of all sentence strings
         original_labels = example["labels"]                 # List of all labels for these sentences
         n_original_sentences = len(original_sentence_texts)
@@ -247,7 +251,9 @@ def collate_fn_sent_imp(
         # 1. Input 0: (query, full_context) - Always included, NO augmentation for baseline
         full_context_txt = example["full_context"]
         
-        texts_to_tokenize.append((q, full_context_txt))
+        texts_to_tokenize.append(
+            (q, build_title_context_text(title, full_context_txt, tokenizer=tokenizer)[0])
+        )
         origin_ids.append(example_id)
         context_indices.append(0)  # 0 indicates full context
 
@@ -271,7 +277,9 @@ def collate_fn_sent_imp(
             else:
                 augmented_ctx_minus_i = ctx_minus_i
             
-            texts_to_tokenize.append((q, augmented_ctx_minus_i))
+            texts_to_tokenize.append(
+                (q, build_title_context_text(title, augmented_ctx_minus_i, tokenizer=tokenizer)[0])
+            )
             origin_ids.append(example_id)
             # IMPORTANT: context_indices must refer to the *original index* of the removed sentence
             context_indices.append(original_idx + 1)

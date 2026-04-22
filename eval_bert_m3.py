@@ -28,7 +28,11 @@ from torch.amp import autocast
 from tqdm import tqdm
 from transformers import AutoTokenizer
 
-from amortized_data import build_amortized_student_batch
+from amortized_data import (
+    build_amortized_student_batch,
+    build_title_context_text,
+    resolve_example_title,
+)
 from infer_m3 import (
     DEFAULT_COMPRESS_STRATEGY,
     DEFAULT_HARD_GATE,
@@ -166,15 +170,19 @@ def compute_legacy_scores(
 
         for batch_idx, example in enumerate(batch_examples):
             question = example["question"]
+            title = resolve_example_title(example)
             full_context = example["full_context"]
             sentence_texts = get_sentence_texts(example)
 
-            texts_to_tokenize.append((question, full_context))
+            texts_to_tokenize.append(
+                (question, build_title_context_text(title, full_context, tokenizer=tokenizer)[0])
+            )
             score_map.append((batch_idx, 0))
 
             for sent_idx, sentence in enumerate(sentence_texts):
+                context_for_score = remove_sentence(full_context, sentence, sentence_texts, sent_idx)
                 texts_to_tokenize.append(
-                    (question, remove_sentence(full_context, sentence, sentence_texts, sent_idx))
+                    (question, build_title_context_text(title, context_for_score, tokenizer=tokenizer)[0])
                 )
                 score_map.append((batch_idx, sent_idx + 1))
 
@@ -253,6 +261,7 @@ def compute_amortized_scores(
                 {
                     "example_id": batch_idx,
                     "question": example["question"],
+                    "title": resolve_example_title(example),
                     "full_context": example["full_context"],
                     "sentence_texts": sentence_texts,
                     "sentence_count": len(sentence_texts),

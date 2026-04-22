@@ -1,5 +1,7 @@
 # Compressor
 
+NOTE: this project use conda env name `312`. I prepared all dependencies in this `312` env to run.
+
 ## Amortized LOO Revision
 
 The repository now supports two model variants:
@@ -13,11 +15,15 @@ The intended framing is:
 - amortize counterfactual sentence deletion,
 - keep explicit redaction only as the teacher path during training.
 
-For the amortized model, one encoder pass over `(query, full_chunk)` produces:
+For the amortized model, one encoder pass over `(query, title + full_chunk)` produces:
 
 - one chunk-level clue-richness logit,
 - one contextualized representation per sentence,
 - one predicted delta per sentence.
+
+The optional document title is conditioning metadata. The encoder sees it before the
+context, separated by the tokenizer separator token, but sentence masks and sentence
+delta targets still apply only to the context sentences.
 
 At inference time, amortized checkpoints remove the redacted-input loop entirely. `compress.py`, `compress2json.py`, and `eval_bert_m3.py` will auto-detect `model_variant="amortized"` from the saved checkpoint config and run the single-pass path.
 
@@ -26,7 +32,7 @@ At inference time, amortized checkpoints remove the redacted-input loop entirely
 Use:
 
 ```bash
-python train_m3_amortized.py data.json --saved_models saved_amortized
+python train_m3_amortized.py hqa/new_train_group3_with_title.json --saved_models saved_amortized --labelf
 ```
 
 Training still builds explicit leave-one-out teacher targets inside each batch, but the student model only encodes the full chunk once per example. The loss combines:

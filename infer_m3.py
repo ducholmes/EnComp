@@ -15,7 +15,11 @@ import torch
 import torch.nn as nn
 from transformers import AutoTokenizer
 
-from amortized_data import build_amortized_student_batch
+from amortized_data import (
+    build_amortized_student_batch,
+    build_title_context_text,
+    resolve_example_title,
+)
 
 
 LEGACY_ADAPTIVE_STRATEGY = "adaptive"
@@ -735,6 +739,7 @@ def _run_enhanced_amortized_inference(
             {
                 "example_id": example_index,
                 "question": data_example["question"],
+                "title": resolve_example_title(data_example),
                 "full_context": data_example["full_context"],
                 "sentence_texts": [sentence["sentence"] for sentence in sentences_data],
                 "sentence_count": len(sentences_data),
@@ -830,12 +835,15 @@ def _run_enhanced_legacy_inference(
 
     for example_index, data_example in enumerate(data_examples):
         question = data_example["question"]
+        title = resolve_example_title(data_example)
         full_context = data_example["full_context"]
         sentence_texts = [
             sentence["sentence"] for sentence in data_example.get("sentences", [])
         ]
 
-        all_texts_to_tokenize.append((question, full_context))
+        all_texts_to_tokenize.append(
+            (question, build_title_context_text(title, full_context, tokenizer=tokenizer)[0])
+        )
         batch_map.append((example_index, 0))
 
         for sent_idx, sentence_to_remove in enumerate(sentence_texts):
@@ -851,8 +859,9 @@ def _run_enhanced_legacy_inference(
                     for idx, sentence in enumerate(sentence_texts)
                     if idx != sent_idx
                 ).strip()
+            context_for_score = context_minus_sentence if context_minus_sentence else full_context
             all_texts_to_tokenize.append(
-                (question, context_minus_sentence if context_minus_sentence else full_context)
+                (question, build_title_context_text(title, context_for_score, tokenizer=tokenizer)[0])
             )
             batch_map.append((example_index, sent_idx + 1))
 
