@@ -21,7 +21,7 @@ from infer_m3 import (
     DEFAULT_T_DOC,
     STRATEGY_CHOICES,
 )
-from utils import load_spacy_pipeline
+from utils import format_segments_for_reader, load_spacy_pipeline
 
 
 # Load spaCy model for sentence segmentation
@@ -153,11 +153,21 @@ def merge_overlapping_segments(segments: List[Dict]) -> List[Dict]:
     
     return merged_segments
 
-def add_title_prefix(segment: Dict) -> Dict:
-    """Add title prefix to segment if title is not in the text."""
-    if segment['title'].lower() not in segment['text'].lower():
-        segment['text'] = f"{segment['title']}. {segment['text']}"
-    return segment
+def collect_titles(segments: List[Dict]) -> List[str]:
+    """Collect unique titles from segments while preserving rank order."""
+    titles = []
+    for segment in segments:
+        segment_titles = segment.get("titles")
+        if segment_titles is None:
+            segment_titles = segment.get("title", "")
+        if isinstance(segment_titles, str):
+            segment_titles = [segment_titles]
+
+        for title in segment_titles:
+            title = str(title).strip()
+            if title and title not in titles:
+                titles.append(title)
+    return titles
 
 def group_short_segments(segments: List[Dict]) -> List[Dict]:
     """Group short segments together while keeping long segments separate."""
@@ -180,9 +190,6 @@ def group_short_segments(segments: List[Dict]) -> List[Dict]:
     current_sentence_count = 0
     
     for segment in short_segments:
-        # Add title prefix if needed
-        segment = add_title_prefix(segment)
-        
         segment_sentences = count_sentences(segment['text'])
         
         if current_sentence_count + segment_sentences <= 12:
@@ -221,9 +228,11 @@ def create_grouped_segment(segments: List[Dict]) -> Dict:
 
     # Use the highest score among grouped segments
     max_score = max(float(seg['score']) for seg in segments)
+    titles = collect_titles(segments)
 
     return {
-        'title': segments[0]['title'],  # Use first title or could combine
+        'title': "; ".join(titles),
+        'titles': titles,
         'text': combined_text,
         'score': str(max_score),
         'hasanswer': any(seg['hasanswer'] for seg in segments)
@@ -297,7 +306,7 @@ def compress_contexts_batch(
             # Sort by score (high to low) and combine
             compressed_segments.sort(key=lambda x: float(x['score']), reverse=True)
 
-            final_document = "\n".join(segment['text'] for segment in compressed_segments)
+            final_document = format_segments_for_reader(compressed_segments)
 
             # Return result with answer preserved
             result = {

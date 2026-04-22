@@ -301,11 +301,21 @@ def preprocess_contexts(question_data: Dict, k: int, nlp_model=None) -> List[Dic
         
         return merged_segments
 
-    def add_title_prefix(segment: Dict) -> Dict:
-        """Add title prefix to segment if title is not in the text."""
-        if segment['title'].lower() not in segment['text'].lower():
-            segment['text'] = segment['title'] + '. ' + segment['text']
-        return segment
+    def collect_titles(segments: List[Dict]) -> List[str]:
+        """Collect unique titles from segments while preserving rank order."""
+        titles = []
+        for segment in segments:
+            segment_titles = segment.get("titles")
+            if segment_titles is None:
+                segment_titles = segment.get("title", "")
+            if isinstance(segment_titles, str):
+                segment_titles = [segment_titles]
+
+            for title in segment_titles:
+                title = str(title).strip()
+                if title and title not in titles:
+                    titles.append(title)
+        return titles
 
     def create_grouped_segment(segments: List[Dict]) -> Dict:
         """Create a single segment from a group of segments."""
@@ -322,9 +332,11 @@ def preprocess_contexts(question_data: Dict, k: int, nlp_model=None) -> List[Dic
             combined_text += segment['text']
 
         max_score = max(float(seg['score']) for seg in segments)
+        titles = collect_titles(segments)
 
         return {
-            'title': segments[0]['title'],
+            'title': "; ".join(titles),
+            'titles': titles,
             'text': combined_text,
             'score': str(max_score),
             'hasanswer': any(seg['hasanswer'] for seg in segments)
@@ -349,7 +361,6 @@ def preprocess_contexts(question_data: Dict, k: int, nlp_model=None) -> List[Dic
         current_sentence_count = 0
         
         for segment in short_segments:
-            segment = add_title_prefix(segment)
             segment_sentences = count_sentences(segment['text'], nlp_model)
             
             if current_sentence_count + segment_sentences <= 12:
@@ -394,3 +405,38 @@ def count_tokens(text: str) -> int:
         )
         _TOKEN_COUNT_FALLBACK_WARNED = True
     return len(regex.findall(r"\S+", text))
+
+
+def get_segment_titles(segment: Dict) -> List[str]:
+    """Return a normalized list of title strings for a context segment."""
+    segment_titles = segment.get("titles")
+    if segment_titles is None:
+        segment_titles = segment.get("title", "")
+    if isinstance(segment_titles, str):
+        segment_titles = [segment_titles]
+    if not isinstance(segment_titles, (list, tuple)):
+        segment_titles = [segment_titles]
+
+    titles = []
+    for title in segment_titles:
+        title = str(title).strip()
+        if title and title not in titles:
+            titles.append(title)
+    return titles
+
+
+def format_segments_for_reader(segments: List[Dict]) -> str:
+    """Format non-empty context segments with document headers for the reader."""
+    blocks = []
+    doc_index = 1
+    for segment in segments:
+        text = str(segment.get("text", "")).strip()
+        if not text:
+            continue
+
+        title = "; ".join(get_segment_titles(segment))
+        header = f"# Doc {doc_index}: {title}" if title else f"# Doc {doc_index}"
+        blocks.append(f"{header}\n{text}")
+        doc_index += 1
+
+    return "\n\n".join(blocks)

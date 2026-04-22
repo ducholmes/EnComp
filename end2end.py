@@ -30,6 +30,7 @@ from utils import (
     evaluate_batch,
     preprocess_contexts,
     count_tokens,
+    format_segments_for_reader,
     load_spacy_pipeline,
 )
 
@@ -538,7 +539,7 @@ class EndToEndPipeline:
             processed_segments.sort(key=lambda x: float(x['score']), reverse=True)
             
             # Count tokens in processed segments and create final document
-            final_document = "\n".join(segment['text'] for segment in processed_segments)
+            final_document = format_segments_for_reader(processed_segments)
             processed_tokens = count_tokens(final_document)
             
             total_original_tokens += original_tokens
