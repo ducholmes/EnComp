@@ -18,6 +18,7 @@ from infer_m3 import (
     DEFAULT_RECALL_MIN_KEEP_RATIO,
     build_doc_first_strategy,
 )
+from utils import join_compressed_sentences
 
 MAX_LENGTH = 2048
 
@@ -188,14 +189,15 @@ class QueryAwareCompressor:
                         if dense_idx < len(dense_predictions):
                             predicted_labels[original_idx] = dense_predictions[dense_idx]
 
-                critical_sentences = [
-                    sentences[i]
-                    for i, label in enumerate(predicted_labels)
+                kept_sentence_indices = [
+                    sent_idx
+                    for sent_idx, label in enumerate(predicted_labels)
                     if label == "yes"
                 ]
                 final_compressed_data[batch_item_idx][paragraph_idx] = {
                     **paragraph_data,
-                    "text": " ".join(critical_sentences),
+                    "text": join_compressed_sentences(sentences, kept_sentence_indices),
+                    "kept_sentence_indices": kept_sentence_indices,
                 }
 
             return final_compressed_data
@@ -300,13 +302,19 @@ class QueryAwareCompressor:
             predicted_labels = self.inference_strategy.predict_critical_sentences(deltas=deltas, p0=p0)
             
             # Concatenate 'yes' sentences
-            critical_sentences = [
-                sentences[i] for i, label in enumerate(predicted_labels) if label == "yes"
+            kept_sentence_indices = [
+                sent_idx
+                for sent_idx, label in enumerate(predicted_labels)
+                if label == "yes"
             ]
-            compressed_text = " ".join(critical_sentences)
+            compressed_text = join_compressed_sentences(sentences, kept_sentence_indices)
             
             # Create compressed paragraph with preserved metadata
-            compressed_paragraph = {**original_paragraph_data, 'text': compressed_text}
+            compressed_paragraph = {
+                **original_paragraph_data,
+                'text': compressed_text,
+                'kept_sentence_indices': kept_sentence_indices,
+            }
             
             return batch_item_idx, paragraph_idx, compressed_paragraph
 

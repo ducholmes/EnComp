@@ -407,6 +407,31 @@ def count_tokens(text: str) -> int:
     return len(regex.findall(r"\S+", text))
 
 
+def normalize_reader_body(text: Any) -> str:
+    """Collapse repeated whitespace in text shown to the reader."""
+    return regex.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def join_compressed_sentences(sentences: List[str], kept_indices: List[int]) -> str:
+    """Join retained sentences, marking skipped spans between non-adjacent kept sentences."""
+    parts = []
+    previous_idx = None
+    for sent_idx in kept_indices:
+        if sent_idx < 0 or sent_idx >= len(sentences):
+            continue
+
+        sentence = normalize_reader_body(sentences[sent_idx])
+        if not sentence:
+            continue
+
+        if previous_idx is not None and sent_idx > previous_idx + 1:
+            parts.append("...")
+        parts.append(sentence)
+        previous_idx = sent_idx
+
+    return normalize_reader_body(" ".join(parts))
+
+
 def get_segment_titles(segment: Dict) -> List[str]:
     """Return a normalized list of title strings for a context segment."""
     segment_titles = segment.get("titles")
@@ -419,24 +444,21 @@ def get_segment_titles(segment: Dict) -> List[str]:
 
     titles = []
     for title in segment_titles:
-        title = str(title).strip()
+        title = normalize_reader_body(title)
         if title and title not in titles:
             titles.append(title)
     return titles
 
 
 def format_segments_for_reader(segments: List[Dict]) -> str:
-    """Format non-empty context segments with document headers for the reader."""
+    """Format non-empty context segments with title prefixes for the reader."""
     blocks = []
-    doc_index = 1
     for segment in segments:
-        text = str(segment.get("text", "")).strip()
+        text = normalize_reader_body(segment.get("text", ""))
         if not text:
             continue
 
         title = "; ".join(get_segment_titles(segment))
-        header = f"# Doc {doc_index}: {title}" if title else f"# Doc {doc_index}"
-        blocks.append(f"{header}\n{text}")
-        doc_index += 1
+        blocks.append(f"{title}: {text}" if title else text)
 
     return "\n\n".join(blocks)
