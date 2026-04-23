@@ -21,7 +21,7 @@ from infer_m3 import (
     DEFAULT_T_DOC,
     STRATEGY_CHOICES,
 )
-from utils import format_segments_for_reader, load_spacy_pipeline
+from utils import count_tokens, format_segments_for_reader, load_spacy_pipeline
 
 
 # Load spaCy model for sentence segmentation
@@ -253,10 +253,15 @@ def compress_contexts_batch(
     recall_min_keep_ratio: float = DEFAULT_RECALL_MIN_KEEP_RATIO,
     recall_max_keep_ratio: float = DEFAULT_RECALL_MAX_KEEP_RATIO,
     recall_min_keep: int = DEFAULT_RECALL_MIN_KEEP,
-) -> List[Dict]:
+) -> Tuple[List[Dict], Dict[str, Any]]:
     """Main function to compress contexts for multiple questions in batches."""
     if not questions_data:
-        return []
+        return [], {
+            "total_questions": 0,
+            "compression_ratio": 0,
+            "total_original_tokens": 0,
+            "total_compressed_tokens": 0,
+        }
 
     # Initialize the compressor
     compressor = QueryAwareCompressor(
@@ -273,6 +278,8 @@ def compress_contexts_batch(
         recall_min_keep=recall_min_keep,
     )
     all_results = []
+    total_original_tokens = 0
+    total_compressed_tokens = 0
 
     # Process preprocessing for all questions first
     preprocessed_data = []
@@ -287,6 +294,8 @@ def compress_contexts_batch(
         processed_segments = group_short_segments(merged_segments)
 
         preprocessed_data.append((question_data['question'], processed_segments, question_data))
+        original_text = "\n".join(segment['text'] for segment in processed_segments)
+        total_original_tokens += count_tokens(original_text)
 
     # Process in batches for compression
     compression_start = time.time()
@@ -307,6 +316,7 @@ def compress_contexts_batch(
             compressed_segments.sort(key=lambda x: float(x['score']), reverse=True)
 
             final_document = format_segments_for_reader(compressed_segments)
+            total_compressed_tokens += count_tokens(final_document)
 
             # Return result with answer preserved
             result = {
@@ -322,7 +332,16 @@ def compress_contexts_batch(
             all_results.append(result)
     avg_compress_time = (time.time() - compression_start) / len(questions_data)
     print(f"Avg compression time per question: {avg_compress_time*1000:.4f} ms")
-    return all_results
+    metadata = {
+        "total_questions": len(all_results),
+        "compression_ratio": (
+            total_compressed_tokens / total_original_tokens
+            if total_original_tokens > 0 else 0
+        ),
+        "total_original_tokens": total_original_tokens,
+        "total_compressed_tokens": total_compressed_tokens,
+    }
+    return all_results, metadata
 
 
 def main():
@@ -400,7 +419,7 @@ def main():
 
     # Process all questions in batches
     print(f"Processing {len(questions)} questions with batch size {args.batch_size}...")
-    results = compress_contexts_batch(
+    results, compression_metadata = compress_contexts_batch(
         questions,
         args.k,
         args.batch_size,
@@ -416,11 +435,22 @@ def main():
         recall_min_keep=args.recall_min_keep,
     )
 
+    output_payload = {
+        "metadata": {
+            "input_file": os.path.abspath(args.input),
+            "model_path": os.path.abspath(args.model_path),
+            "k": args.k,
+            **compression_metadata,
+        },
+        "data": results,
+    }
+
     # Save output
     with open(args.output, 'w') as f:
-        json.dump(results, f, indent=2)
+        json.dump(output_payload, f, indent=2)
 
     print(f"Completed processing {len(results)} questions")
+    print(f"Compression ratio: {compression_metadata['compression_ratio']:.6f}")
     print(f"Output saved to {args.output}")
 
 if __name__ == "__main__":
