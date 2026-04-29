@@ -56,6 +56,8 @@ METRIC_PATTERNS = {
     "inference_sec": re.compile(r"^Total Inference Time:\s*([0-9]+(?:\.[0-9]+)?)\s*seconds\s*$"),
     "compression_rate": re.compile(r"^Average Compression Rate:\s*([0-9]+(?:\.[0-9]+)?)\s*$"),
     "empty_predictions": re.compile(r"^Empty Predictions:\s*(\d+)/(\d+)\s*$"),
+    "peak_vram_gb": re.compile(r"^Peak VRAM Usage:\s*([0-9]+(?:\.[0-9]+)?)\s*GB\s*$"),
+    "peak_vram_allocated_gb": re.compile(r"^Peak VRAM Allocated:\s*([0-9]+(?:\.[0-9]+)?)\s*GB\s*$"),
 }
 
 

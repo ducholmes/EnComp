@@ -41,6 +41,7 @@ MAX_OUT_LENGTH = 512
 MAX_IN_LENGTH = 10240
 PREPROCESS_WORKERS_ENV = "END2END_PREPROCESS_WORKERS"
 DEFAULT_PREPROCESS_WORKER_CAP = 16
+BYTES_PER_GIB = 1024 ** 3
 
 
 def parse_visible_cuda_devices(raw_value: Optional[str]) -> Optional[List[str]]:
@@ -133,6 +134,75 @@ def select_best_single_reader_gpu(num_gpus: int) -> int:
         range(num_gpus),
         key=lambda device_idx: torch.cuda.get_device_properties(device_idx).total_memory,
     )
+
+
+def reset_cuda_peak_vram_stats() -> None:
+    """Reset CUDA allocator peak stats after model placement is finalized."""
+    if not torch.cuda.is_available():
+        return
+
+    if torch.cuda.is_initialized():
+        torch.cuda.synchronize()
+
+    for device_idx in range(torch.cuda.device_count()):
+        if torch.cuda.memory_reserved(device_idx) > 0:
+            torch.cuda.reset_peak_memory_stats(device_idx)
+
+
+def print_peak_vram_usage(cuda_visible_devices: Optional[List[str]] = None) -> None:
+    """Report the peak PyTorch CUDA memory reserved during the measured run."""
+    if not torch.cuda.is_available():
+        print("Peak VRAM Usage: N/A (CUDA unavailable)")
+        return
+
+    if torch.cuda.is_initialized():
+        torch.cuda.synchronize()
+
+    per_device_stats = []
+    for device_idx in range(torch.cuda.device_count()):
+        peak_reserved = max(
+            torch.cuda.max_memory_reserved(device_idx),
+            torch.cuda.memory_reserved(device_idx),
+        )
+        peak_allocated = max(
+            torch.cuda.max_memory_allocated(device_idx),
+            torch.cuda.memory_allocated(device_idx),
+        )
+        if peak_reserved == 0 and peak_allocated == 0:
+            continue
+
+        physical_device = (
+            cuda_visible_devices[device_idx]
+            if cuda_visible_devices and device_idx < len(cuda_visible_devices)
+            else str(device_idx)
+        )
+        per_device_stats.append(
+            {
+                "device_idx": device_idx,
+                "physical_device": physical_device,
+                "peak_reserved_gb": peak_reserved / BYTES_PER_GIB,
+                "peak_allocated_gb": peak_allocated / BYTES_PER_GIB,
+            }
+        )
+
+    if not per_device_stats:
+        print("Peak VRAM Usage: 0.00 GB")
+        return
+
+    peak_reserved_gb = max(item["peak_reserved_gb"] for item in per_device_stats)
+    peak_allocated_gb = max(item["peak_allocated_gb"] for item in per_device_stats)
+    print(f"Peak VRAM Usage: {peak_reserved_gb:.2f} GB")
+    print(f"Peak VRAM Allocated: {peak_allocated_gb:.2f} GB")
+
+    if len(per_device_stats) > 1:
+        total_peak_reserved_gb = sum(item["peak_reserved_gb"] for item in per_device_stats)
+        print(f"Sum of Per-GPU Peak VRAM Usage: {total_peak_reserved_gb:.2f} GB")
+        for item in per_device_stats:
+            print(
+                f"GPU {item['device_idx']} (physical device {item['physical_device']}) "
+                f"Peak VRAM: {item['peak_reserved_gb']:.2f} GB reserved, "
+                f"{item['peak_allocated_gb']:.2f} GB allocated"
+            )
 
 # Load spaCy model for sentence segmentation - optimize with disabled components
 SPACY_EXCLUDE = ['tagger', 'parser', 'ner', 'lemmatizer', 'tok2vec', 'attribute_ruler']
@@ -620,6 +690,7 @@ def main():
         recall_max_keep_ratio=args.recall_max_keep_ratio,
         recall_min_keep=args.recall_min_keep,
     )
+    reset_cuda_peak_vram_stats()
 
     # Load input data
     questions = []
@@ -731,6 +802,7 @@ def main():
     print(f"Total Inference Time: {avg_inference_time:.4f} seconds")
     print(f"Average Compression Rate: {compression_rate:.3f}")
     print(f"Empty Predictions: {total_empty_predictions}/{total_count}")
+    print_peak_vram_usage(pipeline.cuda_visible_devices)
     print("="*80)
 
 if __name__ == "__main__":
