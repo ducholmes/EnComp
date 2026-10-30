@@ -1,0 +1,11 @@
+# Tested Python 3.12 environment; install an appropriate PyTorch CUDA build for your hardware.
+torch==2.6.0
+transformers==4.57.6
+peft==0.15.2
+huggingface-hub==0.35.3
+numpy==2.2.6
+spacy==3.8.7
+tiktoken==0.11.0
+tqdm==4.67.1
+regex==2024.11.6
+pytest>=8

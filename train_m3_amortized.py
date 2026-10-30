@@ -1,757 +1,476 @@
-import argparse
-from contextlib import nullcontext
-import functools
-import gc
-import json
-import os
-import random
-import shutil
-import sys
-import warnings
+"""Reproducible single-pass student training with training-only counterfactuals."""
 
+from __future__ import annotations
+
+import argparse
+import functools
+import json
+import math
+import random
+import time
+from contextlib import nullcontext
+from pathlib import Path
+
+import numpy as np
 import torch
-import torch.cuda as cuda
 from peft import LoraConfig, TaskType, get_peft_model
-from torch.optim import AdamW
 from torch.utils.data import DataLoader
-from tqdm.auto import tqdm
+from tqdm import tqdm
 from transformers import AutoTokenizer, get_linear_schedule_with_warmup
 
-from amortized_data import AmortizedSentImpSet, build_amortized_student_batch, collate_fn_amortized_sent_imp
-from infer_m3 import AdaptiveThresholdStrategy, DocFirstInferenceStrategy
-from loss_amortized import AmortizedSentenceImportanceLoss
+from amortized_data import (
+    AmortizedSentImpSet,
+    build_amortized_student_batch,
+    collate_fn_amortized_sent_imp,
+)
+from loss_amortized import (
+    AmortizedSentenceImportanceLoss,
+    BinarySentenceClassificationLoss,
+)
 from model3 import TextProbNet
+from utils import (
+    file_sha256,
+    question_key,
+    read_records,
+    split_by_question,
+    write_json,
+)
 
 
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-torch.set_float32_matmul_precision("medium")
-
-SENTENCE_BUCKET_ORDER = ("under_3", "3_8", "9_15", "16_plus")
-SENTENCE_BUCKET_WEIGHTS = {
-    "under_3": 1.0,
-    "3_8": 1.0,
-    "9_15": 1.2,
-    "16_plus": 1.1,
-}
+def seed_worker(worker_id):
+    seed = torch.initial_seed() % 2**32
+    random.seed(seed)
+    np.random.seed(seed)
 
 
-def resolve_amp_dtype(device, amp_dtype_name):
-    if device.type != "cuda" or amp_dtype_name == "none":
-        return None
-
-    if amp_dtype_name == "auto":
-        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-    if amp_dtype_name == "bfloat16":
-        return torch.bfloat16
-    if amp_dtype_name == "float16":
-        return torch.float16
-
-    raise ValueError(f"Unsupported amp_dtype: {amp_dtype_name}")
+def seed_everything(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
-def parse_optional_bool(value):
-    if value is None or isinstance(value, bool):
-        return True if value is None else value
-    return value.strip().lower() not in {"0", "false", "no", "off"}
-
-
-def get_sentence_bucket(sentence_count):
-    if sentence_count < 3:
-        return "under_3"
-    if sentence_count <= 8:
-        return "3_8"
-    if sentence_count <= 15:
-        return "9_15"
-    return "16_plus"
-
-
-def build_sentence_bucket_weights():
-    for bucket_name, weight in SENTENCE_BUCKET_WEIGHTS.items():
-        if weight <= 0:
-            raise ValueError(f"Bucket weight for {bucket_name} must be > 0, got {weight}.")
-    return dict(SENTENCE_BUCKET_WEIGHTS)
-
-
-def summarize_sentence_buckets(data):
-    bucket_counts = {bucket_name: 0 for bucket_name in SENTENCE_BUCKET_ORDER}
-    for example in data:
-        bucket_counts[get_sentence_bucket(len(example.get("sentences", [])))] += 1
-    return bucket_counts
-
-
-def format_sentence_bucket_stats(bucket_counts):
-    total = sum(bucket_counts.values())
-    parts = []
-    for bucket_name in SENTENCE_BUCKET_ORDER:
-        count = bucket_counts[bucket_name]
-        share = (100.0 * count / total) if total > 0 else 0.0
-        parts.append(f"{bucket_name}={count} ({share:.1f}%)")
-    return ", ".join(parts)
-
-
-def format_sentence_bucket_weights(bucket_weights):
-    return ", ".join(f"{bucket_name}={bucket_weights[bucket_name]:.2f}" for bucket_name in SENTENCE_BUCKET_ORDER)
-
-
-def resolve_example_weights(sentence_counts, bucket_weights, device):
-    weights = [bucket_weights[get_sentence_bucket(int(sentence_count))] for sentence_count in sentence_counts.tolist()]
-    return torch.tensor(weights, dtype=torch.float32, device=device)
-
-
-def get_autocast_context(device, amp_dtype):
-    if device.type != "cuda" or amp_dtype is None:
-        return nullcontext()
-    return torch.autocast(device_type=device.type, dtype=amp_dtype)
-
-
-def _prepare_student_outputs_for_loss(student_outputs):
-    return {
-        "chunk_logits": student_outputs["chunk_logits"].float(),
-        "sentence_deltas": student_outputs["sentence_deltas"].float(),
-        "sentence_valid_mask": student_outputs["sentence_valid_mask"],
-    }
-
-
-def resolve_model_runtime(args, amp_dtype, for_serialization=False):
-    effective_attn_implementation = args.attn_implementation if args.attn_implementation != "none" else None
-    effective_gradient_checkpointing = args.gradient_checkpointing
-    model_torch_dtype = None
-
-    if for_serialization:
-        effective_attn_implementation = "eager"
-        effective_gradient_checkpointing = False
-        model_torch_dtype = amp_dtype
-    else:
-        if effective_attn_implementation == "flash_attention_2" and amp_dtype is None:
-            warnings.warn(
-                "flash_attention_2 requires CUDA mixed precision. Falling back to eager attention."
-            )
-            effective_attn_implementation = "eager"
-        model_torch_dtype = amp_dtype if effective_attn_implementation == "flash_attention_2" else None
-
-    return effective_attn_implementation, effective_gradient_checkpointing, model_torch_dtype
-
-
-def build_training_model(args, amp_dtype, for_serialization=False):
-    effective_attn_implementation, effective_gradient_checkpointing, model_torch_dtype = resolve_model_runtime(
-        args,
-        amp_dtype,
-        for_serialization=for_serialization,
+def amp_context(device, dtype):
+    return (
+        torch.autocast(device.type, dtype=dtype) if dtype is not None else nullcontext()
     )
 
+
+def build_training_model(args, backbone_config=None):
     model = TextProbNet(
         model_name=args.model_name,
+        model_variant="amortized",
         dropout_rate=args.dropout_rate,
         num_pooling_heads=args.num_pooling_heads,
-        model_variant="amortized",
-        attn_implementation=effective_attn_implementation,
-        gradient_checkpointing=effective_gradient_checkpointing,
-        torch_dtype=model_torch_dtype,
+        attn_implementation=args.attn_implementation,
+        gradient_checkpointing=args.gradient_checkpointing,
+        backbone_config=backbone_config,
     )
-
-    lora_config = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=args.lora_dropout,
-        bias="none",
-        target_modules=["attn.Wo", "attn.Wqkv", "mlp.Wi", "mlp.Wo"],
-        task_type=TaskType.FEATURE_EXTRACTION,
+    model.bert = get_peft_model(
+        model.bert,
+        LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            target_modules=["attn.Wo", "attn.Wqkv", "mlp.Wi", "mlp.Wo"],
+            bias="none",
+            task_type=TaskType.FEATURE_EXTRACTION,
+        ),
     )
-    model.bert = get_peft_model(model.bert, lora_config)
-
-    for name, param in model.named_parameters():
-        if "lora_" in name or not name.startswith("bert."):
-            param.requires_grad = True
-        else:
-            param.requires_grad = False
-
+    for name, parameter in model.named_parameters():
+        parameter.requires_grad = "lora_" in name or not name.startswith("bert.")
+    model.training_objective = args.objective
     return model
 
 
-def run_teacher_forward(model, batch, device, amp_dtype=None):
+def run_teacher_forward(model, batch, device, dtype=None, batch_size=16):
+    """Stop-gradient targets from the current document scorer, in eval mode.
+
+    Microbatch full and redacted passages to bound the training-only teacher
+    memory. The teacher is the current model, not a separate frozen checkpoint.
+    """
     was_training = model.training
     model.eval()
-    with torch.no_grad():
-        with get_autocast_context(device, amp_dtype):
-            teacher_scores, _ = model(
-                input_ids=batch["teacher_input_ids"].to(device, non_blocking=True),
-                attention_mask=batch["teacher_attention_mask"].to(device, non_blocking=True),
-            )
-    if was_training:
-        model.train()
-    return teacher_scores.float()
+    scores = []
+    try:
+        with torch.no_grad(), amp_context(device, dtype):
+            for start in range(0, len(batch["teacher_input_ids"]), batch_size):
+                logits, _ = model(
+                    batch["teacher_input_ids"][start : start + batch_size].to(device),
+                    batch["teacher_attention_mask"][start : start + batch_size].to(
+                        device
+                    ),
+                )
+                scores.append(logits.float())
+    finally:
+        model.train(was_training)
+    return torch.cat(scores)
 
 
-def compute_amortized_loss(model, batch, loss_criterion, device, amp_dtype=None, sentence_bucket_weights=None):
-    teacher_scores = run_teacher_forward(model, batch, device, amp_dtype=amp_dtype)
-
-    with get_autocast_context(device, amp_dtype):
-        student_outputs = model(
-            input_ids=batch["input_ids"].to(device, non_blocking=True),
-            attention_mask=batch["attention_mask"].to(device, non_blocking=True),
-            sentence_token_mask=batch["sentence_token_mask"].to(device, non_blocking=True),
-        )
-    student_outputs = _prepare_student_outputs_for_loss(student_outputs)
-    example_weights = None
-    if sentence_bucket_weights is not None:
-        example_weights = resolve_example_weights(batch["sentence_counts"], sentence_bucket_weights, device)
-
-    loss = loss_criterion(
-        student_chunk_logits=student_outputs["chunk_logits"],
-        student_sentence_deltas=student_outputs["sentence_deltas"],
-        sentence_valid_mask=student_outputs["sentence_valid_mask"],
-        sentence_labels=batch["sentence_labels"].to(device, non_blocking=True),
-        doc_labels=batch["doc_labels"].to(device, non_blocking=True),
-        example_ids=batch["example_ids"],
-        teacher_scores=teacher_scores.detach(),
-        teacher_origin_ids=batch["teacher_origin_ids"],
-        teacher_context_indices=batch["teacher_context_indices"],
-        example_weights=example_weights,
-    )
-
-    return loss
-
-
-def build_validation_strategy(args):
-    base_strategy = AdaptiveThresholdStrategy(min_delta_threshold=args.val_min_delta)
-    return DocFirstInferenceStrategy(
-        base_strategy=base_strategy,
-        T_doc=args.val_t_doc,
-        hard_gate=args.val_hard_gate,
-    )
-
-
-def validate_compression_metrics(
-    model,
-    val_examples,
-    tokenizer,
-    device,
-    amp_dtype,
-    max_length,
-    infer_batch_size,
-    strategy,
+def compute_amortized_loss(
+    model, batch, criterion, device, dtype=None, teacher_batch_size=16
 ):
+    # Reject incomplete training examples instead of assigning document targets
+    # whose critical evidence was truncated out of the encoder input.
+    visible = batch["sentence_token_mask"].any(-1)
+    if not torch.equal(visible, batch["sentence_exists_mask"]):
+        raise ValueError(
+            "Training passage truncated: increase --max_seq_length or split long passages"
+        )
+    teacher = (
+        run_teacher_forward(model, batch, device, dtype, teacher_batch_size)
+        if model.training_objective == "marginal"
+        else None
+    )
+    with amp_context(device, dtype):
+        outputs = model(
+            batch["input_ids"].to(device),
+            batch["attention_mask"].to(device),
+            sentence_token_mask=batch["sentence_token_mask"].to(device),
+        )
+    return criterion(
+        outputs["chunk_logits"].float(),
+        outputs["sentence_deltas"].float(),
+        outputs["sentence_valid_mask"],
+        batch["sentence_labels"],
+        batch["doc_labels"],
+        batch["example_ids"],
+        teacher,
+        batch.get("teacher_origin_ids"),
+        batch.get("teacher_context_indices"),
+    )
+
+
+def validate(model, loader, criterion, device, dtype, teacher_batch_size):
     model.eval()
-    total_valid_sentences = 0
-    total_predicted_positive = 0
-    total_valid_critical = 0
-    total_retained_critical = 0
-    positive_docs = 0
-    doc_positive_hits = 0
-    coverage_sum = 0.0
-
-    progress_bar = tqdm(
-        range(0, len(val_examples), infer_batch_size),
-        desc="Validation (compressor)",
-        leave=False,
-        dynamic_ncols=True,
-        file=sys.stdout,
-    )
-
-    with torch.inference_mode():
-        for start_idx in progress_bar:
-            batch_examples = val_examples[start_idx : start_idx + infer_batch_size]
-            try:
-                batch = build_amortized_student_batch(
-                    batch_of_examples=batch_examples,
-                    tokenizer=tokenizer,
-                    max_length=max_length,
-                )
-                with get_autocast_context(device, amp_dtype):
-                    student_outputs = model(
-                        input_ids=batch["input_ids"].to(device, non_blocking=True),
-                        attention_mask=batch["attention_mask"].to(device, non_blocking=True),
-                        sentence_token_mask=batch["sentence_token_mask"].to(device, non_blocking=True),
-                    )
-                student_outputs = _prepare_student_outputs_for_loss(student_outputs)
-                chunk_logits = student_outputs["chunk_logits"].cpu()
-                sentence_deltas = student_outputs["sentence_deltas"].cpu()
-                sentence_valid_mask = student_outputs["sentence_valid_mask"].cpu()
-                sentence_labels = batch["sentence_labels"]
-
-                for row_idx in range(len(batch_examples)):
-                    labels = sentence_labels[row_idx]
-                    valid_mask = sentence_valid_mask[row_idx] & (labels >= 0)
-                    valid_indices = valid_mask.nonzero(as_tuple=False).squeeze(-1).tolist()
-                    if not valid_indices:
-                        continue
-
-                    total_valid_sentences += len(valid_indices)
-
-                    gold_critical_mask = valid_mask & (labels == 1)
-                    num_valid_critical = int(gold_critical_mask.sum().item())
-
-                    dense_deltas = {
-                        dense_idx: float(sentence_deltas[row_idx, original_idx].item())
-                        for dense_idx, original_idx in enumerate(valid_indices)
-                    }
-                    dense_predictions = strategy.predict_critical_sentences(
-                        deltas=dense_deltas,
-                        p0=float(chunk_logits[row_idx].item()),
-                    )
-
-                    predicted_positive_mask = torch.zeros_like(valid_mask, dtype=torch.bool)
-                    for dense_idx, original_idx in enumerate(valid_indices):
-                        if dense_idx < len(dense_predictions) and dense_predictions[dense_idx] == "yes":
-                            predicted_positive_mask[original_idx] = True
-
-                    kept_count = int(predicted_positive_mask.sum().item())
-                    retained_critical = int((predicted_positive_mask & gold_critical_mask).sum().item())
-
-                    total_predicted_positive += kept_count
-                    total_valid_critical += num_valid_critical
-                    total_retained_critical += retained_critical
-
-                    if num_valid_critical > 0:
-                        positive_docs += 1
-                        coverage_sum += retained_critical / num_valid_critical
-                        if retained_critical > 0:
-                            doc_positive_hits += 1
-
-                current_coverage = coverage_sum / positive_docs if positive_docs > 0 else 0.0
-                current_doc_recall = doc_positive_hits / positive_docs if positive_docs > 0 else 0.0
-                current_retention = (
-                    total_predicted_positive / total_valid_sentences if total_valid_sentences > 0 else 0.0
-                )
-                progress_bar.set_postfix(
-                    {
-                        "coverage": f"{current_coverage:.4f}",
-                        "doc_recall": f"{current_doc_recall:.4f}",
-                        "retain": f"{current_retention:.4f}",
-                    }
-                )
-            except Exception as exc:
-                print(f"\nError during validation: {exc}")
-                progress_bar.set_postfix({"metrics": "Error"})
-
-    critical_coverage = coverage_sum / positive_docs if positive_docs > 0 else 0.0
-    doc_positive_recall = doc_positive_hits / positive_docs if positive_docs > 0 else 0.0
-    critical_recall = total_retained_critical / total_valid_critical if total_valid_critical > 0 else 0.0
-    sentence_retention_rate = total_predicted_positive / total_valid_sentences if total_valid_sentences > 0 else 0.0
-    sentence_precision = total_retained_critical / total_predicted_positive if total_predicted_positive > 0 else 0.0
-
-    metrics = {
-        "critical_coverage": critical_coverage,
-        "doc_positive_recall": doc_positive_recall,
-        "critical_recall": critical_recall,
-        "sentence_precision": sentence_precision,
-        "sentence_retention_rate": sentence_retention_rate,
-        "positive_docs": positive_docs,
-        "valid_critical_sentences": total_valid_critical,
-        "predicted_positive_sentences": total_predicted_positive,
-        "valid_sentences": total_valid_sentences,
-    }
-    print(
-        "Validation metrics: "
-        f"critical_coverage={critical_coverage:.4f}, "
-        f"doc_positive_recall={doc_positive_recall:.4f}, "
-        f"critical_recall={critical_recall:.4f}, "
-        f"sentence_precision={sentence_precision:.4f}, "
-        f"sentence_retention_rate={sentence_retention_rate:.4f}"
-    )
-    return metrics
+    total, count = 0.0, 0
+    with torch.no_grad():
+        for batch in loader:
+            loss = compute_amortized_loss(
+                model, batch, criterion, device, dtype, teacher_batch_size
+            )
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Non-finite validation loss")
+            size = len(batch["example_ids"])
+            total += float(loss) * size
+            count += size
+    if not count:
+        raise ValueError("Empty validation loader")
+    return total / count
 
 
-def get_checkpoint_selection_key(metrics):
-    return (
-        metrics["critical_coverage"],
-        metrics["doc_positive_recall"],
-        metrics["critical_recall"],
-        -metrics["sentence_retention_rate"],
-    )
-
-
-def maybe_cache_top_checkpoint(model, epoch, metrics, top_checkpoints, raw_checkpoint_dir, top_k):
-    selection_key = get_checkpoint_selection_key(metrics)
-
-    if top_k <= 0:
-        return False, None
-
-    if len(top_checkpoints) >= top_k and selection_key <= top_checkpoints[-1]["selection_key"]:
-        return False, None
-
-    snapshot_path = None
-    if raw_checkpoint_dir is not None:
-        snapshot_path = os.path.join(raw_checkpoint_dir, f"epoch_{epoch:03d}.pt")
-        torch.save(
+def export_checkpoints(ranking, args, tokenizer, backbone_config):
+    for rank, entry in enumerate(ranking, 1):
+        snapshot = torch.load(entry["snapshot"], map_location="cpu", weights_only=True)
+        model = build_training_model(args, backbone_config)
+        model.load_state_dict(snapshot["model"], strict=True)
+        model.merge_lora_weights()
+        destination = Path(args.saved_models) / f"rank_{rank}_epoch_{entry['epoch']}"
+        model.save_pretrained(destination)
+        tokenizer.save_pretrained(destination)
+        write_json(destination / "training_args.json", vars(args))
+        write_json(
+            destination / "selection_metrics.json",
+            {"validation_loss": entry["validation_loss"]},
+        )
+        write_json(
+            destination / "inference_config.json",
             {
-                "epoch": epoch,
-                "metrics": metrics,
-                "state_dict": {
-                    key: value.detach().cpu().clone()
-                    for key, value in model.state_dict().items()
-                },
+                "t_doc": 0.12,
+                "min_delta_threshold": 0.01,
+                "max_keep_ratio": 1.0 if args.objective == "binary" else 0.4,
+                "max_length": args.max_seq_length,
+                "sentence_threshold": args.sentence_threshold,
             },
-            snapshot_path,
         )
-
-    top_checkpoints.append(
-        {
-            "epoch": epoch,
-            "metrics": metrics,
-            "selection_key": selection_key,
-            "snapshot_path": snapshot_path,
-        }
-    )
-    top_checkpoints.sort(key=lambda item: item["selection_key"], reverse=True)
-
-    if len(top_checkpoints) > top_k:
-        removed = top_checkpoints.pop(-1)
-        if removed.get("snapshot_path") and os.path.exists(removed["snapshot_path"]):
-            os.remove(removed["snapshot_path"])
-
-    rank = next(
-        idx + 1
-        for idx, item in enumerate(top_checkpoints)
-        if item["epoch"] == epoch and item["selection_key"] == selection_key
-    )
-    return True, rank
-
-
-def save_ranked_checkpoints(top_checkpoints, args, amp_dtype, tokenizer):
-    if not args.saved_models or not top_checkpoints:
-        return
-
-    ranking_payload = []
-
-    for rank, checkpoint in enumerate(top_checkpoints, start=1):
-        snapshot = torch.load(checkpoint["snapshot_path"], map_location="cpu")
-        save_model = build_training_model(args, amp_dtype, for_serialization=True)
-        save_model.load_state_dict(snapshot["state_dict"], strict=True)
-        save_model.merge_lora_weights()
-
-        output_path = os.path.join(args.saved_models, f"rank_{rank}_epoch_{checkpoint['epoch']}")
-        os.makedirs(output_path, exist_ok=True)
-        save_model.save_pretrained(output_path)
-        tokenizer.save_pretrained(output_path)
-        torch.save({k: v for k, v in vars(args).items()}, os.path.join(output_path, "training_args.bin"))
-
-        with open(os.path.join(output_path, "selection_metrics.json"), "w", encoding="utf-8") as f:
-            json.dump(checkpoint["metrics"], f, indent=2)
-
-        ranking_payload.append(
-            {
-                "rank": rank,
-                "epoch": checkpoint["epoch"],
-                "metrics": checkpoint["metrics"],
-                "path": output_path,
-            }
-        )
-        print(f"Saved ranked checkpoint #{rank} from epoch {checkpoint['epoch']} to {output_path}")
-
-        del save_model
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-    with open(os.path.join(args.saved_models, "checkpoint_ranking.json"), "w", encoding="utf-8") as f:
-        json.dump(ranking_payload, f, indent=2)
+        if args.objective == "binary":
+            write_json(
+                destination / "binary_config.json",
+                {
+                    "baseline_type": "binary_sentence_classifier",
+                    "sentence_threshold": args.sentence_threshold,
+                    "max_keep_ratio": 1.0,
+                    "min_keep": 0,
+                },
+            )
+        entry["path"] = str(destination)
+        del model
+    write_json(Path(args.saved_models) / "checkpoint_ranking.json", ranking)
 
 
 def train(args):
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-        print(f"Using GPU: {torch.cuda.get_device_name(0)}")
+    for name in (
+        "per_device_batch_size",
+        "teacher_batch_size",
+        "gradient_accumulation_steps",
+        "num_epochs",
+        "top_k_checkpoints",
+        "max_seq_length",
+    ):
+        if getattr(args, name) <= 0:
+            raise ValueError(f"{name} must be positive")
+    if args.objective == "binary" and args.augmentation:
+        raise ValueError("Augmentation option applies to the marginal objective")
+    output = Path(args.saved_models)
+    if output.exists() and any(output.iterdir()):
+        raise ValueError(
+            f"Output directory is not empty: {output}. Choose a new run directory."
+        )
+    records = read_records(args.data_path)
+    if args.validation_data:
+        train_records, validation_records = records, read_records(args.validation_data)
+        overlap = {question_key(r) for r in train_records} & {
+            question_key(r) for r in validation_records
+        }
+        if overlap:
+            raise ValueError(
+                f"Train/validation leakage: {len(overlap)} overlapping questions"
+            )
     else:
-        device = torch.device("cpu")
-        print("Using CPU")
-
-    amp_dtype = resolve_amp_dtype(device, args.amp_dtype)
-    if amp_dtype is None:
-        print("Automatic mixed precision disabled.")
-    else:
-        print(f"Using AMP dtype: {amp_dtype}")
-
-    print(f"Loading tokenizer: {args.model_name}")
+        train_records, validation_records = split_by_question(records, args.split_seed)
+    if not train_records or not validation_records:
+        raise ValueError("Training and validation must both be nonempty")
+    seed_everything(args.seed)
+    device = torch.device(
+        args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    dtype = None
+    if device.type == "cuda" and args.amp_dtype != "none":
+        dtype = torch.bfloat16 if args.amp_dtype == "bfloat16" else torch.float16
+        if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+            raise ValueError("bfloat16 is unavailable; use --amp_dtype float16")
     tokenizer = AutoTokenizer.from_pretrained(args.model_name, use_fast=True)
-    if not tokenizer.is_fast:
-        raise ValueError("Amortized training requires a fast tokenizer with offset mappings.")
+    label_tag = "label_f" if args.labelf else args.label_tag
+    datasets = [
+        AmortizedSentImpSet(r, label_tag) for r in (train_records, validation_records)
+    ]
+    # Validate labels and spans before downloading/loading a large backbone.
+    from amortized_data import find_sentence_spans
 
-    print(f"Loading data from: {args.data_path}")
-    with open(args.data_path, "r", encoding="utf-8") as f:
-        raw_data = json.load(f)
-
-    split_rng = random.Random(args.split_seed)
-    split_rng.shuffle(raw_data)
-    print(f"Shuffled data before split with seed={args.split_seed}.")
-
-    split_idx = int(len(raw_data) * 0.9)
-    train_data = raw_data[:split_idx]
-    val_data = raw_data[split_idx:]
-    print(f"Data split: {len(train_data)} train, {len(val_data)} validation examples.")
-    sentence_bucket_weights = build_sentence_bucket_weights()
-    print(f"Train sentence buckets: {format_sentence_bucket_stats(summarize_sentence_buckets(train_data))}")
-    print(f"Train bucket loss weights: {format_sentence_bucket_weights(sentence_bucket_weights)}")
-
-    if args.labelf:
-        print("Using label_f for hard+soft labels.")
-        label_tag = "label_f"
-    else:
-        label_tag = "label"
-
-    collate_wrapper = functools.partial(
-        collate_fn_amortized_sent_imp,
-        tokenizer=tokenizer,
-        max_length=args.max_seq_length,
-        max_sents_for_removal=args.max_sents_for_removal,
+    for dataset in datasets:
+        for index in range(len(dataset)):
+            example = dataset[index]
+            if not example["sentence_texts"]:
+                raise ValueError("Training passages must contain at least one sentence")
+            find_sentence_spans(example["full_context"], example["sentence_texts"])
+    generator = torch.Generator().manual_seed(args.seed)
+    loaders = [
+        DataLoader(
+            dataset,
+            batch_size=args.per_device_batch_size,
+            shuffle=(i == 0),
+            num_workers=args.num_workers,
+            worker_init_fn=seed_worker,
+            generator=generator,
+            collate_fn=functools.partial(
+                collate_fn_amortized_sent_imp
+                if args.objective == "marginal"
+                else build_amortized_student_batch,
+                tokenizer=tokenizer,
+                max_length=args.max_seq_length,
+                **(
+                    {"augment": i == 0 and args.augmentation}
+                    if args.objective == "marginal"
+                    else {}
+                ),
+            ),
+        )
+        for i, dataset in enumerate(datasets)
+    ]
+    model = build_training_model(args).to(device)
+    backbone_config = model.backbone_config
+    parameters = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(
+        parameters, lr=args.lr, weight_decay=args.weight_decay, eps=args.adam_epsilon
     )
-
-    train_dataset = AmortizedSentImpSet(train_data, label_tag=label_tag)
-    train_dataloader = DataLoader(
-        train_dataset,
-        batch_size=args.per_device_batch_size,
-        collate_fn=collate_wrapper,
-        shuffle=True,
-        num_workers=args.num_workers,
-        pin_memory=device.type == "cuda",
-    )
-
-    val_examples = None
-    if val_data:
-        val_dataset = AmortizedSentImpSet(val_data, label_tag=label_tag)
-        val_examples = [val_dataset[idx] for idx in range(len(val_dataset))]
-
-    model = build_training_model(args, amp_dtype)
-
-    total_params = sum(param.numel() for param in model.parameters())
-    trainable_params = sum(param.numel() for param in model.parameters() if param.requires_grad)
-    print(f"Total params: {total_params}")
-    print(f"Trainable params: {trainable_params} ({100 * trainable_params / total_params:.2f}%)")
-
-    model.to(device)
-
-    loss_criterion = AmortizedSentenceImportanceLoss(
-        rank_margin=args.rank_margin,
-        rank_weight=args.rank_weight,
-        zero_anchor_weight=args.zero_anchor_weight,
-        distill_weight=args.distill_weight,
-        bce_weight=args.bce_weight,
-        reduction="mean",
-    )
-
-    optimizer = AdamW(
-        [{"params": [p for p in model.parameters() if p.requires_grad], "lr": args.lr}],
-        lr=args.lr,
-        eps=args.adam_epsilon,
-    )
-    grad_scaler = torch.amp.GradScaler(
-        device=device.type,
-        enabled=device.type == "cuda" and amp_dtype == torch.float16,
-    )
-
-    num_update_steps_per_epoch = max(1, len(train_dataloader) // args.gradient_accumulation_steps)
-    total_steps = num_update_steps_per_epoch * args.num_epochs
+    updates_per_epoch = math.ceil(len(loaders[0]) / args.gradient_accumulation_steps)
     scheduler = get_linear_schedule_with_warmup(
-        optimizer,
-        num_warmup_steps=args.warmup_steps,
-        num_training_steps=total_steps,
+        optimizer, args.warmup_steps, updates_per_epoch * args.num_epochs
     )
+    scaler = torch.amp.GradScaler(device.type, enabled=dtype == torch.float16)
+    criterion = (
+        AmortizedSentenceImportanceLoss(
+            rank_margin=args.rank_margin,
+            rank_weight=args.rank_weight,
+            zero_anchor_weight=args.zero_anchor_weight,
+            distill_weight=args.distill_weight,
+            bce_weight=args.bce_weight,
+            doc_pos_weight=args.doc_pos_weight,
+        )
+        if args.objective == "marginal"
+        else BinarySentenceClassificationLoss(args.sentence_pos_weight)
+    )
+    output.mkdir(parents=True, exist_ok=True)
+    write_json(output / "training_args.json", vars(args))
+    from utils import runtime_metadata
 
-    print("\n--- Starting Amortized LoRA Training ---")
-    print(f"  Num Epochs = {args.num_epochs}")
-    print(f"  Per-device Batch Size = {args.per_device_batch_size}")
-    print(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
-    print(f"  Effective Batch Size = {args.per_device_batch_size * args.gradient_accumulation_steps}")
-    print(f"  Total Optimization Steps = {total_steps}")
-    print(f"  Max sentences for teacher redaction = {args.max_sents_for_removal}")
-    print(f"  Validation selection: t_doc={args.val_t_doc}, min_delta={args.val_min_delta}, hard_gate={args.val_hard_gate}")
-    print(f"  Top-K checkpoints = {args.top_k_checkpoints}")
-    print("-" * 30)
-
-    global_step = 0
-    top_checkpoints = []
-    validation_strategy = build_validation_strategy(args)
-    raw_checkpoint_dir = None
-
-    if args.saved_models:
-        os.makedirs(args.saved_models, exist_ok=True)
-        raw_checkpoint_dir = os.path.join(args.saved_models, "_raw_topk")
-        shutil.rmtree(raw_checkpoint_dir, ignore_errors=True)
-        os.makedirs(raw_checkpoint_dir, exist_ok=True)
-
-    for epoch in range(args.num_epochs):
+    manifest = {
+        "runtime": runtime_metadata(),
+        "input_sha256": file_sha256(args.data_path),
+        "validation_sha256": file_sha256(args.validation_data)
+        if args.validation_data
+        else None,
+        "train_questions": sorted({question_key(r) for r in train_records}),
+        "validation_questions": sorted({question_key(r) for r in validation_records}),
+        "train_passages": len(train_records),
+        "validation_passages": len(validation_records),
+        "selection_metric": "validation_loss",
+        "seed": args.seed,
+        "trainable_parameters": sum(p.numel() for p in parameters),
+    }
+    write_json(output / "run_manifest.json", manifest)
+    ranking, history = [], []
+    started = time.perf_counter()
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    for epoch in range(1, args.num_epochs + 1):
         model.train()
         optimizer.zero_grad(set_to_none=True)
-        total_train_loss = 0.0
-        peak_vram_gb = 0.0
-
-        progress_bar = tqdm(
-            enumerate(train_dataloader),
-            total=len(train_dataloader),
-            desc=f"Epoch {epoch + 1}/{args.num_epochs} Training",
-            leave=False,
-            dynamic_ncols=True,
-            file=sys.stdout,
-        )
-
-        for step, batch in progress_bar:
-            try:
-                loss = compute_amortized_loss(
-                    model,
-                    batch,
-                    loss_criterion,
-                    device,
-                    amp_dtype=amp_dtype,
-                    sentence_bucket_weights=sentence_bucket_weights,
+        total, count = 0.0, 0
+        accumulated_examples = 0
+        for step, batch in enumerate(tqdm(loaders[0], desc=f"Epoch {epoch}")):
+            loss = compute_amortized_loss(
+                model, batch, criterion, device, dtype, args.teacher_batch_size
+            )
+            if not torch.isfinite(loss):
+                raise FloatingPointError(
+                    f"Non-finite training loss at epoch {epoch}, step {step}"
                 )
-            except Exception as exc:
-                print(f"\nError during amortized forward/loss pass at step {step}: {exc}")
-                continue
-
-            loss = loss / args.gradient_accumulation_steps
-            if grad_scaler.is_enabled():
-                grad_scaler.scale(loss).backward()
-            else:
-                loss.backward()
-
-            current_vram_gb = cuda.memory_reserved() / 1024**3 if torch.cuda.is_available() else 0.0
-            peak_vram_gb = max(peak_vram_gb, current_vram_gb)
-
-            if (step + 1) % args.gradient_accumulation_steps == 0 or (step + 1) == len(train_dataloader):
-                if grad_scaler.is_enabled():
-                    grad_scaler.unscale_(optimizer)
+            size = len(batch["example_ids"])
+            scaler.scale(loss * size).backward()
+            accumulated_examples += size
+            total += float(loss.detach()) * size
+            count += size
+            if (step + 1) % args.gradient_accumulation_steps == 0 or step + 1 == len(
+                loaders[0]
+            ):
+                scaler.unscale_(optimizer)
+                for parameter in parameters:
+                    if parameter.grad is not None:
+                        parameter.grad.div_(accumulated_examples)
                 torch.nn.utils.clip_grad_norm_(
-                    [p for p in model.parameters() if p.requires_grad],
+                    parameters,
                     args.max_grad_norm,
+                    error_if_nonfinite=not scaler.is_enabled(),
                 )
-                if grad_scaler.is_enabled():
-                    grad_scaler.step(optimizer)
-                    grad_scaler.update()
-                else:
-                    optimizer.step()
-                scheduler.step()
+                previous_scale = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                if scaler.get_scale() >= previous_scale:
+                    scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
-                global_step += 1
-
-            accumulated_loss_value = loss.item() * args.gradient_accumulation_steps
-            total_train_loss += accumulated_loss_value
-            progress_bar.set_postfix(
+                accumulated_examples = 0
+        validation_loss = validate(
+            model, loaders[1], criterion, device, dtype, args.teacher_batch_size
+        )
+        metrics = {
+            "epoch": epoch,
+            "training_loss": total / count,
+            "validation_loss": validation_loss,
+            "elapsed_seconds": time.perf_counter() - started,
+        }
+        history.append(metrics)
+        write_json(output / "history.json", history)
+        print(json.dumps(metrics))
+        snapshot = output / f"epoch_{epoch}.pt"
+        if (
+            len(ranking) < args.top_k_checkpoints
+            or validation_loss < ranking[-1]["validation_loss"]
+        ):
+            torch.save({"model": model.state_dict(), "epoch": epoch}, snapshot)
+            ranking.append(
                 {
-                    "loss": f"{accumulated_loss_value:.4f}",
-                    "avg_loss": f"{total_train_loss / (step + 1):.4f}",
-                    "lr": f"{scheduler.get_last_lr()[0]:.2e}",
-                    "step": global_step,
-                    "vram": f"{current_vram_gb:.1f}GB",
+                    "epoch": epoch,
+                    "validation_loss": validation_loss,
+                    "snapshot": str(snapshot),
                 }
             )
-
-        avg_train_loss = total_train_loss / len(train_dataloader) if len(train_dataloader) > 0 else 0.0
-        print(f"\nEpoch {epoch + 1} Average Training Loss: {avg_train_loss:.4f}")
-        print(f"Epoch {epoch + 1} Peak VRAM Usage: {peak_vram_gb:.2f}GB")
-
-        if val_examples:
-            validation_metrics = validate_compression_metrics(
-                model,
-                val_examples,
-                tokenizer,
-                device,
-                amp_dtype,
-                args.val_max_seq_length,
-                args.val_infer_batch_size,
-                validation_strategy,
-            )
-            kept, rank = maybe_cache_top_checkpoint(
-                model=model,
-                epoch=epoch + 1,
-                metrics=validation_metrics,
-                top_checkpoints=top_checkpoints,
-                raw_checkpoint_dir=raw_checkpoint_dir,
-                top_k=args.top_k_checkpoints,
-            )
-            if kept:
-                print(
-                    f"Checkpoint from epoch {epoch + 1} entered top-{args.top_k_checkpoints} at rank {rank}."
-                )
-            else:
-                print(
-                    f"Epoch {epoch + 1} did not enter the top-{args.top_k_checkpoints} checkpoint set."
-                )
-
-            if top_checkpoints:
-                current_best = top_checkpoints[0]
-                best_metrics = current_best["metrics"]
-                print(
-                    "Current best checkpoint: "
-                    f"epoch={current_best['epoch']}, "
-                    f"critical_coverage={best_metrics['critical_coverage']:.4f}, "
-                    f"doc_positive_recall={best_metrics['doc_positive_recall']:.4f}, "
-                    f"critical_recall={best_metrics['critical_recall']:.4f}, "
-                    f"sentence_retention_rate={best_metrics['sentence_retention_rate']:.4f}"
-                )
-        elif args.saved_models and args.top_k_checkpoints > 0 and epoch + 1 == args.num_epochs:
-            kept, rank = maybe_cache_top_checkpoint(
-                model=model,
-                epoch=epoch + 1,
-                metrics={
-                    "critical_coverage": 0.0,
-                    "doc_positive_recall": 0.0,
-                    "critical_recall": 0.0,
-                    "sentence_precision": 0.0,
-                    "sentence_retention_rate": 0.0,
-                    "positive_docs": 0,
-                    "valid_critical_sentences": 0,
-                    "predicted_positive_sentences": 0,
-                    "valid_sentences": 0,
-                },
-                top_checkpoints=top_checkpoints,
-                raw_checkpoint_dir=raw_checkpoint_dir,
-                top_k=args.top_k_checkpoints,
-            )
-            if kept:
-                print(f"Cached final epoch {epoch + 1} because no validation split was available.")
-
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-    del model
-    gc.collect()
-    if torch.cuda.is_available():
+            ranking.sort(key=lambda entry: (entry["validation_loss"], entry["epoch"]))
+            if len(ranking) > args.top_k_checkpoints:
+                Path(ranking.pop()["snapshot"]).unlink()
+        write_json(output / "checkpoint_ranking.json", ranking)
+    manifest.update(
+        {
+            "training_seconds": time.perf_counter() - started,
+            "peak_vram_allocated_gb": torch.cuda.max_memory_allocated(device) / 1024**3
+            if device.type == "cuda"
+            else None,
+        }
+    )
+    write_json(output / "run_manifest.json", manifest)
+    del model, optimizer, scheduler, parameters
+    if device.type == "cuda":
         torch.cuda.empty_cache()
+    export_checkpoints(ranking, args, tokenizer, backbone_config)
 
-    save_ranked_checkpoints(top_checkpoints, args, amp_dtype, tokenizer)
 
-    if raw_checkpoint_dir is not None:
-        shutil.rmtree(raw_checkpoint_dir, ignore_errors=True)
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("data_path")
+    parser.add_argument(
+        "--objective", choices=["marginal", "binary"], default="marginal"
+    )
+    parser.add_argument(
+        "--sentence_pos_weight", type=float, default=1.0, help="BCE ablation only"
+    )
+    parser.add_argument(
+        "--sentence_threshold",
+        type=float,
+        default=0.5,
+        help="BCE ablation inference only",
+    )
+    parser.add_argument("--validation_data")
+    parser.add_argument("--saved_models", default="saved/encomp-release")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--split_seed", type=int, default=42)
+    parser.add_argument("--model_name", default="answerdotai/ModernBERT-large")
+    parser.add_argument("--device")
+    parser.add_argument("--max_seq_length", type=int, default=3072)
+    parser.add_argument("--teacher_batch_size", type=int, default=16)
+    parser.add_argument("--num_pooling_heads", type=int, default=8)
+    parser.add_argument("--dropout_rate", type=float, default=0.1)
+    parser.add_argument("--lora_r", type=int, default=64)
+    parser.add_argument("--lora_alpha", type=int, default=16)
+    parser.add_argument("--lora_dropout", type=float, default=0.1)
+    parser.add_argument(
+        "--gradient_checkpointing", action=argparse.BooleanOptionalAction, default=False
+    )
+    parser.add_argument(
+        "--attn_implementation", choices=["eager", "sdpa"], default="sdpa"
+    )
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
+    parser.add_argument("--num_epochs", type=int, default=6)
+    parser.add_argument("--per_device_batch_size", type=int, default=16)
+    parser.add_argument("--lr", type=float, default=7e-5)
+    parser.add_argument("--weight_decay", type=float, default=0.02)
+    parser.add_argument(
+        "--amp_dtype", choices=["bfloat16", "float16", "none"], default="bfloat16"
+    )
+    parser.add_argument("--adam_epsilon", type=float, default=1e-8)
+    parser.add_argument("--warmup_steps", type=int, default=200)
+    parser.add_argument("--max_grad_norm", type=float, default=1.0)
+    parser.add_argument("--num_workers", type=int, default=0)
+    parser.add_argument("--rank_margin", type=float, default=0.35)
+    parser.add_argument("--rank_weight", type=float, default=1.5)
+    parser.add_argument("--zero_anchor_weight", type=float, default=1.0)
+    parser.add_argument("--distill_weight", type=float, default=1.0)
+    parser.add_argument("--bce_weight", type=float, default=0.6)
+    parser.add_argument("--doc_pos_weight", type=float, default=5.0)
+    parser.add_argument("--top_k_checkpoints", type=int, default=3)
+    parser.add_argument("--label_tag", default="label")
+    parser.add_argument(
+        "--labelf", action="store_true", help="Legacy alias for --label_tag label_f"
+    )
+    parser.add_argument(
+        "--augmentation", action=argparse.BooleanOptionalAction, default=False
+    )
+    return parser
 
-    print("\n--- Amortized LoRA Training finished. ---")
+
+def main(argv=None):
+    train(build_parser().parse_args(argv))
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train amortized single-pass sentence importance model with LoRA")
-    parser.add_argument("data_path", type=str, help="Path to the JSON data file.")
-    parser.add_argument("--saved_models", type=str, default="saved_amortized", help="Directory to save model checkpoints.")
-    parser.add_argument("--split_seed", type=int, default=24, help="Random seed used to shuffle the JSON records before the train/validation split.")
-    parser.add_argument("--max_seq_length", type=int, default=3072, help="Maximum sequence length.")
-    parser.add_argument("--max_sents_for_removal", type=int, default=60, help="Maximum number of teacher redactions per example.")
-    parser.add_argument("--model_name", type=str, default="answerdotai/ModernBERT-large", help="Base HuggingFace model.")
-    parser.add_argument("--num_pooling_heads", type=int, default=8, help="Number of pooling heads.")
-    parser.add_argument("--dropout_rate", type=float, default=0.1, help="Dropout rate for custom heads.")
-    parser.add_argument("--lora_r", type=int, default=64, help="LoRA attention dimension (rank).")
-    parser.add_argument("--lora_alpha", type=int, default=16, help="LoRA alpha scaling parameter.")
-    parser.add_argument("--lora_dropout", type=float, default=0.1, help="LoRA dropout probability.")
-    parser.add_argument("--gradient_checkpointing", nargs="?", const=True, default=False, type=parse_optional_bool, help="Enable gradient checkpointing in the base model. Defaults to off")
-    parser.add_argument("--attn_implementation", type=str, default="flash_attention_2", choices=["none", "sdpa", "flash_attention_2", "eager"])
-    parser.add_argument("--gradient_accumulation_steps", type=int, default=2)
-    parser.add_argument("--num_epochs", type=int, default=6, help="Number of training epochs.")
-    parser.add_argument("--per_device_batch_size", type=int, default=24, help="Batch size per GPU.")
-    parser.add_argument("--val_infer_batch_size", type=int, default=24, help="Batch size for compressor-style validation inference.")
-    parser.add_argument("--lr", type=float, default=5e-5, help="Learning rate.")
-    parser.add_argument("--amp_dtype", type=str, default="auto", choices=["auto", "bfloat16", "float16", "none"], help="Autocast dtype for CUDA. 'auto' prefers bfloat16 when supported.")
-    parser.add_argument("--adam_epsilon", type=float, default=1e-8, help="AdamW epsilon.")
-    parser.add_argument("--warmup_steps", type=int, default=100, help="Linear warmup steps.")
-    parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm.")
-    parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers.")
-    parser.add_argument("--rank_margin", type=float, default=0.35, help="Margin between critical and non-critical sentence deltas.")
-    parser.add_argument("--rank_weight", type=float, default=1.5, help="Weight for pairwise ranking between critical and non-critical deltas.")
-    parser.add_argument("--zero_anchor_weight", type=float, default=1.0, help="Weight for pulling non-critical or clue-free sentence deltas toward zero.")
-    parser.add_argument("--distill_weight", type=float, default=1.0)
-    parser.add_argument("--bce_weight", type=float, default=0.6)
-    parser.add_argument("--val_max_seq_length", type=int, default=3072)
-    parser.add_argument("--val_t_doc", type=float, default=0.08)
-    parser.add_argument("--val_min_delta", type=float, default=0.01)
-    parser.add_argument("--val_hard_gate", nargs="?", const=True, default=True, type=parse_optional_bool)
-    parser.add_argument("--top_k_checkpoints", type=int, default=3)
-    parser.add_argument("--labelf", action="store_true")
-
-    train(parser.parse_args())
+    main()

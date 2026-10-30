@@ -1,4 +1,6 @@
-from typing import List, Optional
+"""Section 3.2 marginal-contrastive objective and the independent BCE ablation."""
+
+from typing import List
 
 import torch
 import torch.nn as nn
@@ -12,8 +14,9 @@ class AmortizedSentenceImportanceLoss(nn.Module):
         rank_weight: float = 1.5,
         zero_anchor_weight: float = 1.0,
         distill_weight: float = 1.0,
-        bce_weight: float = 0.75,
+        bce_weight: float = 0.6,
         reduction: str = "mean",
+        doc_pos_weight: float = 5.0,
     ):
         super().__init__()
         if reduction not in {"mean", "sum", "none"}:
@@ -25,7 +28,9 @@ class AmortizedSentenceImportanceLoss(nn.Module):
         self.distill_weight = distill_weight
         self.bce_weight = bce_weight
         self.reduction = reduction
-        self.register_buffer("doc_pos_weight", torch.tensor([5.0], dtype=torch.float32))
+        self.register_buffer(
+            "doc_pos_weight", torch.tensor([doc_pos_weight], dtype=torch.float32)
+        )
 
     def _doc_bce(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         return F.binary_cross_entropy_with_logits(
@@ -52,14 +57,16 @@ class AmortizedSentenceImportanceLoss(nn.Module):
     ):
         teacher_mask = teacher_origin_ids == example_id
         if not teacher_mask.any():
-            return torch.zeros_like(sentence_deltas), torch.zeros_like(sentence_deltas, dtype=torch.bool)
+            raise ValueError("Missing counterfactual scores for this example")
 
         ex_teacher_scores = teacher_scores[teacher_mask]
         ex_context_indices = teacher_context_indices[teacher_mask]
 
         p0_mask = ex_context_indices == 0
-        if not p0_mask.any():
-            return torch.zeros_like(sentence_deltas), torch.zeros_like(sentence_deltas, dtype=torch.bool)
+        if p0_mask.sum().item() != 1:
+            raise ValueError("Expected exactly one full-context score per example")
+        if len(ex_context_indices.unique()) != len(ex_context_indices):
+            raise ValueError("Duplicate counterfactual sentence index")
 
         p0 = ex_teacher_scores[p0_mask][0]
         teacher_deltas = torch.zeros_like(sentence_deltas)
@@ -86,10 +93,13 @@ class AmortizedSentenceImportanceLoss(nn.Module):
         teacher_scores: torch.Tensor,
         teacher_origin_ids: torch.Tensor,
         teacher_context_indices: torch.Tensor,
-        example_weights: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         device = student_chunk_logits.device
-        teacher_scores = teacher_scores.to(device)
+        teacher_scores = teacher_scores.detach().to(device)
+        if not torch.isfinite(teacher_scores).all():
+            raise ValueError("Nonfinite counterfactual scores")
+        if len(example_ids.unique()) != len(example_ids):
+            raise ValueError("Duplicate example IDs in a batch")
         teacher_origin_ids = teacher_origin_ids.to(device)
         teacher_context_indices = teacher_context_indices.to(device)
         doc_labels = doc_labels.to(device=device, dtype=student_chunk_logits.dtype)
@@ -112,6 +122,8 @@ class AmortizedSentenceImportanceLoss(nn.Module):
                 teacher_context_indices=teacher_context_indices,
             )
 
+            if not torch.equal(supervision_mask & valid_mask, valid_mask):
+                raise ValueError("Missing leave-one-out targets for visible sentences")
             supervision_mask = supervision_mask & valid_mask
             crit_mask = valid_mask & (labels == 1)
             noncrit_mask = valid_mask & (labels == 0)
@@ -128,7 +140,9 @@ class AmortizedSentenceImportanceLoss(nn.Module):
 
             rank_loss = torch.tensor(0.0, device=device)
             if crit_mask.any() and noncrit_mask.any():
-                diffs = pred_deltas[crit_mask].unsqueeze(1) - pred_deltas[noncrit_mask].unsqueeze(0)
+                diffs = pred_deltas[crit_mask].unsqueeze(1) - pred_deltas[
+                    noncrit_mask
+                ].unsqueeze(0)
                 rank_loss = torch.relu(self.rank_margin - diffs).mean()
 
             zero_anchor_mask = valid_mask if doc_target.item() == 0.0 else noncrit_mask
@@ -148,24 +162,45 @@ class AmortizedSentenceImportanceLoss(nn.Module):
             return torch.tensor(0.0, device=device, requires_grad=True)
 
         losses = torch.stack(per_example_losses)
-        weights = None
-        if example_weights is not None:
-            weights = example_weights.to(device=device, dtype=losses.dtype)
-            if weights.ndim != 1 or weights.numel() != losses.numel():
-                raise ValueError(
-                    f"example_weights shape {tuple(weights.shape)} does not match per-example losses {tuple(losses.shape)}."
-                )
-            if torch.any(weights < 0):
-                raise ValueError("example_weights must be non-negative.")
-
-        if self.reduction == "mean":
-            if weights is not None:
-                return (losses * weights).sum() / weights.sum().clamp_min(1e-8)
-            return losses.mean()
         if self.reduction == "sum":
-            if weights is not None:
-                return (losses * weights).sum()
             return losses.sum()
-        if weights is not None:
-            return losses * weights
-        return losses
+        return losses.mean() if self.reduction == "mean" else losses
+
+
+class BinarySentenceClassificationLoss(nn.Module):
+    """Independent sentence BCE ablation; no marginal targets or count penalty."""
+
+    def __init__(self, sentence_pos_weight=1.0):
+        super().__init__()
+        if sentence_pos_weight <= 0:
+            raise ValueError("sentence_pos_weight must be positive")
+        self.register_buffer("sentence_pos_weight", torch.tensor([sentence_pos_weight]))
+
+    def forward(
+        self,
+        student_chunk_logits,
+        student_sentence_deltas,
+        sentence_valid_mask,
+        sentence_labels,
+        doc_labels,
+        example_ids,
+        teacher_scores=None,
+        teacher_origin_ids=None,
+        teacher_context_indices=None,
+    ):
+        labels = sentence_labels.to(student_sentence_deltas.device)
+        losses = []
+        for scores, valid, target in zip(
+            student_sentence_deltas, sentence_valid_mask, labels
+        ):
+            valid = valid & (target >= 0)
+            if not valid.any():
+                raise ValueError("Binary training requires visible sentences")
+            losses.append(
+                F.binary_cross_entropy_with_logits(
+                    scores[valid],
+                    target[valid].float(),
+                    pos_weight=self.sentence_pos_weight.to(scores.device),
+                )
+            )
+        return torch.stack(losses).mean()

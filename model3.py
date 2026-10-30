@@ -1,13 +1,15 @@
+import json
+import math
+import os
+import warnings
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoModel, AutoConfig
-import warnings
-import math
-import json
-import os
-import shutil
 from peft import PeftModel  # Import for LoRA merging
+from transformers import AutoConfig, AutoModel
+from transformers.utils import is_flash_attn_2_available
+
 
 # --- Multi-Head Attention Pooling Module ---
 class MultiHeadAttentionPooling(nn.Module):
@@ -19,6 +21,7 @@ class MultiHeadAttentionPooling(nn.Module):
         num_heads (int): The number of attention heads. Default: 8.
         dropout_rate (float): Dropout rate for attention weights. Default: 0.1.
     """
+
     def __init__(self, hidden_dim, num_heads=8, dropout_rate=0.1):
         super().__init__()
         if hidden_dim % num_heads != 0:
@@ -57,16 +60,24 @@ class MultiHeadAttentionPooling(nn.Module):
         keys = self.key_proj(sequence_output)
         values = self.value_proj(sequence_output)
 
-        keys = keys.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        values = values.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        keys = keys.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(
+            1, 2
+        )
+        values = values.view(
+            batch_size, seq_len, self.num_heads, self.head_dim
+        ).transpose(1, 2)
 
-        queries = self.query_vectors.unsqueeze(0).unsqueeze(2).expand(batch_size, -1, 1, -1)
+        queries = (
+            self.query_vectors.unsqueeze(0).unsqueeze(2).expand(batch_size, -1, 1, -1)
+        )
 
         attention_scores = torch.matmul(queries, keys.transpose(-2, -1))
         attention_scores = attention_scores / math.sqrt(self.head_dim)
 
         if attention_mask is not None:
-            additive_mask = (1.0 - attention_mask.float()).unsqueeze(1).unsqueeze(2) * -1e9
+            additive_mask = (1.0 - attention_mask.float()).unsqueeze(1).unsqueeze(
+                2
+            ) * -1e9
             attention_scores += additive_mask
 
         attention_weights = F.softmax(attention_scores, dim=-1)
@@ -80,10 +91,13 @@ class MultiHeadAttentionPooling(nn.Module):
 
         weighted_values = torch.matmul(attention_weights, values)
         weighted_values = weighted_values.squeeze(2)
-        concatenated_output = weighted_values.transpose(1, 2).contiguous().view(batch_size, -1)
+        concatenated_output = (
+            weighted_values.transpose(1, 2).contiguous().view(batch_size, -1)
+        )
         pooled_output = self.out_proj(concatenated_output)
 
         return pooled_output, avg_attention_weights
+
 
 class SentenceDeltaHead(nn.Module):
     """Predicts contextualized per-sentence marginal contributions from one full encoding."""
@@ -113,7 +127,9 @@ class SentenceDeltaHead(nn.Module):
             nn.init.zeros_(self.output.bias)
 
     def forward(self, sentence_embeddings, global_embedding):
-        global_features = global_embedding.unsqueeze(1).expand(-1, sentence_embeddings.size(1), -1)
+        global_features = global_embedding.unsqueeze(1).expand(
+            -1, sentence_embeddings.size(1), -1
+        )
         fused = torch.cat(
             [
                 sentence_embeddings,
@@ -123,8 +139,12 @@ class SentenceDeltaHead(nn.Module):
             dim=-1,
         )
         contextualized = self.fusion(fused)
-        deltas = self.output(contextualized).squeeze(-1)
+        # Preserve small marginal differences instead of rounding scalar scores
+        # to bf16/fp16 before subtracting teacher logits or applying thresholds.
+        with torch.autocast(contextualized.device.type, enabled=False):
+            deltas = self.output(contextualized.float()).squeeze(-1)
         return contextualized, deltas
+
 
 # --- Revised TextProbNet ---
 class TextProbNet(nn.Module):
@@ -132,38 +152,55 @@ class TextProbNet(nn.Module):
     End-to-end model using a Transformer encoder (e.g., ModernBERT)
     followed by a Multi-Head Attention Pooling head to output a score.
     """
+
     def __init__(
         self,
         model_name="answerdotai/ModernBERT-large",
         dropout_rate=0.1,
         num_pooling_heads=8,
-        model_variant="legacy",
+        model_variant="amortized",
         attn_implementation=None,
         gradient_checkpointing=False,
         torch_dtype=None,
-        **kwargs
+        backbone_config=None,
+        **kwargs,
     ):
         super().__init__()
         self.model_name = model_name
         self.num_pooling_heads = num_pooling_heads
         self.model_variant = model_variant
+        self.training_objective = "marginal"
 
         if self.model_variant not in {"legacy", "amortized"}:
             raise ValueError(f"Unsupported model_variant: {self.model_variant}")
 
         try:
-            config = AutoConfig.from_pretrained(
-                model_name, output_attentions=False, output_hidden_states=False
-            )
+            if backbone_config is not None:
+                config_data = dict(backbone_config)
+                config = AutoConfig.for_model(
+                    config_data.pop("model_type"), **config_data
+                )
+            else:
+                config = AutoConfig.from_pretrained(
+                    model_name, output_attentions=False, output_hidden_states=False
+                )
         except Exception as e:
-            raise RuntimeError(f"Failed to load AutoConfig for {model_name}. Error: {e}")
+            raise RuntimeError(
+                f"Failed to load AutoConfig for {model_name}. Error: {e}"
+            )
 
         self.hidden_dim = config.hidden_size
         model_args = {"config": config}
 
-        if attn_implementation and attn_implementation in ["sdpa", "flash_attention_2", "eager"]:
+        if attn_implementation and attn_implementation in [
+            "sdpa",
+            "flash_attention_2",
+            "eager",
+        ]:
             if hasattr(torch.nn.functional, "scaled_dot_product_attention"):
-                print(f"Loading model '{model_name}' with attn_implementation='{attn_implementation}'")
+                print(
+                    f"Loading model '{model_name}' with attn_implementation='{attn_implementation}'"
+                )
                 model_args["attn_implementation"] = attn_implementation
             else:
                 warnings.warn(
@@ -176,18 +213,25 @@ class TextProbNet(nn.Module):
 
         if torch_dtype is not None:
             print(f"Loading model weights with dtype={torch_dtype}")
-            model_args["dtype"] = torch_dtype
+            model_args["torch_dtype"] = torch_dtype
 
         try:
-            self.bert = AutoModel.from_pretrained(model_name, **model_args)
+            if backbone_config is not None:
+                model_args.pop("config")
+                self.bert = AutoModel.from_config(config, **model_args)
+            else:
+                self.bert = AutoModel.from_pretrained(model_name, **model_args)
         except Exception as e:
             raise RuntimeError(f"Failed to load AutoModel for {model_name}. Error: {e}")
 
+        self.backbone_config = config.to_dict()
         self.use_gradient_checkpointing = gradient_checkpointing
         if self.use_gradient_checkpointing:
             if hasattr(self.bert, "gradient_checkpointing_enable"):
                 print("Enabling gradient checkpointing for the base transformer model.")
-                self.bert.gradient_checkpointing_enable()
+                self.bert.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
             else:
                 warnings.warn(
                     "gradient_checkpointing=True requested, but model does not support it."
@@ -217,10 +261,15 @@ class TextProbNet(nn.Module):
         if sentence_token_mask is None:
             return None, None
 
-        sentence_token_mask = sentence_token_mask.to(device=sequence_output.device, dtype=sequence_output.dtype)
+        sentence_token_mask = sentence_token_mask.to(
+            device=sequence_output.device, dtype=sequence_output.dtype
+        )
         token_counts = sentence_token_mask.sum(dim=-1, keepdim=True)
         safe_counts = token_counts.clamp_min(1.0)
-        sentence_embeddings = torch.einsum("bsh,bns->bnh", sequence_output, sentence_token_mask) / safe_counts
+        sentence_embeddings = (
+            torch.einsum("bsh,bns->bnh", sequence_output, sentence_token_mask)
+            / safe_counts
+        )
         sentence_valid_mask = token_counts.squeeze(-1) > 0
         sentence_embeddings = sentence_embeddings * sentence_valid_mask.unsqueeze(-1)
         return sentence_embeddings, sentence_valid_mask
@@ -242,7 +291,8 @@ class TextProbNet(nn.Module):
 
         global_embedding = pooled_output
         pooled_output = self.dropout(pooled_output)
-        logits = self.final_classifier(pooled_output)
+        with torch.autocast(pooled_output.device.type, enabled=False):
+            logits = self.final_classifier(pooled_output.float())
 
         if self.model_variant != "amortized" or sentence_token_mask is None:
             return logits.squeeze(-1), avg_attention_weights
@@ -284,6 +334,10 @@ class TextProbNet(nn.Module):
 
     def save_pretrained(self, save_directory):
         """Saves the full model state dict and custom config."""
+        if isinstance(self.bert, PeftModel):
+            raise ValueError(
+                "Call merge_lora_weights() before exporting an inference checkpoint"
+            )
         if not os.path.exists(save_directory):
             os.makedirs(save_directory)
 
@@ -299,11 +353,47 @@ class TextProbNet(nn.Module):
             "hidden_dim": self.hidden_dim,
             "dropout_rate": self.dropout.p,
             "model_variant": self.model_variant,
+            "format_version": 2,
+            "training_objective": self.training_objective,
+            "backbone_config": self.backbone_config,
         }
         config_path = os.path.join(save_directory, "custom_config.json")
         print(f"Saving custom model config to {config_path}")
         with open(config_path, "w") as f:
             json.dump(custom_config, f, indent=2)
+
+    @classmethod
+    def load_for_inference(cls, checkpoint, device, attn_implementation="auto"):
+        """Prefer FA2 on supported CUDA installations; record the actual backend."""
+        device = torch.device(device)
+        if attn_implementation not in {"auto", "flash_attention_2", "sdpa", "eager"}:
+            raise ValueError(f"Unsupported attention backend: {attn_implementation}")
+        backend = attn_implementation
+        if backend == "auto":
+            backend = (
+                "flash_attention_2"
+                if device.type == "cuda" and is_flash_attn_2_available()
+                else "sdpa"
+            )
+        options = {"attn_implementation": backend}
+        if backend == "flash_attention_2":
+            options["torch_dtype"] = (
+                torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            )
+        try:
+            model = cls.from_pretrained(checkpoint, **options)
+        except RuntimeError as error:
+            # Strict checkpoint-loading failures must never be treated as a
+            # backend problem. Only retry a failed encoder initialization.
+            if not (
+                attn_implementation == "auto"
+                and backend == "flash_attention_2"
+                and str(error).startswith("Failed to load AutoModel")
+            ):
+                raise
+            warnings.warn(f"FA2 initialization failed; using SDPA: {error}")
+            model = cls.from_pretrained(checkpoint, attn_implementation="sdpa")
+        return model.to(device).eval()
 
     @classmethod
     def from_pretrained(cls, pretrained_path, *model_args, **kwargs):
@@ -314,7 +404,9 @@ class TextProbNet(nn.Module):
 
         config_path = os.path.join(pretrained_path, "custom_config.json")
         if not os.path.exists(config_path):
-            raise FileNotFoundError(f"Configuration file 'custom_config.json' not found in {pretrained_path}.")
+            raise FileNotFoundError(
+                f"Configuration file 'custom_config.json' not found in {pretrained_path}."
+            )
 
         with open(config_path, "r") as f:
             config = json.load(f)
@@ -324,9 +416,17 @@ class TextProbNet(nn.Module):
             "num_pooling_heads": config.get("num_pooling_heads", 8),
             "dropout_rate": config.get("dropout_rate", 0.1),
             "model_variant": config.get("model_variant", "legacy"),
+            "backbone_config": config.get("backbone_config"),
         }
         if not init_params["model_name"]:
             raise ValueError("'model_name' is missing from the configuration.")
+
+        # Older exports omitted the backbone config. Fetch only that small
+        # config, never a second copy of pretrained backbone weights.
+        if init_params["backbone_config"] is None:
+            init_params["backbone_config"] = AutoConfig.from_pretrained(
+                init_params["model_name"]
+            ).to_dict()
 
         final_init_kwargs = {**init_params, **kwargs}
         constructor_args_keys = [
@@ -336,9 +436,13 @@ class TextProbNet(nn.Module):
             "model_variant",
             "attn_implementation",
             "gradient_checkpointing",
+            "torch_dtype",
+            "backbone_config",
         ]
         actual_constructor_args = {
-            key: final_init_kwargs[key] for key in constructor_args_keys if key in final_init_kwargs
+            key: final_init_kwargs[key]
+            for key in constructor_args_keys
+            if key in final_init_kwargs
         }
 
         print(f"Instantiating TextProbNet with: {actual_constructor_args}")
@@ -346,102 +450,21 @@ class TextProbNet(nn.Module):
 
         state_dict_path = os.path.join(pretrained_path, "pytorch_model.bin")
         if not os.path.exists(state_dict_path):
-            raise FileNotFoundError(f"Model state dict file 'pytorch_model.bin' not found at {state_dict_path}.")
+            raise FileNotFoundError(
+                f"Model state dict file 'pytorch_model.bin' not found at {state_dict_path}."
+            )
 
         print(f"Loading state_dict from {state_dict_path}")
-        state_dict = torch.load(state_dict_path, map_location=torch.device("cpu"))
+        state_dict = torch.load(state_dict_path, map_location="cpu", weights_only=True)
 
-        try:
-            missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=True)
-            if missing_keys:
-                print(f"Warning: Missing keys: {missing_keys}")
-            if unexpected_keys:
-                print(f"Warning: Unexpected keys: {unexpected_keys}")
-        except RuntimeError as e:
-            print(f"Error loading state_dict with strict=True: {e}")
-            print("Attempting to load with strict=False...")
-            missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=False)
-            print(f"Missing keys: {missing_keys if missing_keys else 'None'}")
-            print(f"Unexpected keys: {unexpected_keys if unexpected_keys else 'None'}")
+        # Missing learned heads must never be replaced silently by random weights.
+        model.load_state_dict(state_dict, strict=True)
+        model.training_objective = config.get(
+            "training_objective",
+            "binary"
+            if os.path.exists(os.path.join(pretrained_path, "binary_config.json"))
+            else "marginal",
+        )
 
         print("TextProbNet model loaded successfully.")
         return model
-
-if __name__ == "__main__":
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model_name_test = "answerdotai/ModernBERT-large"
-    try:
-        test_config = AutoConfig.from_pretrained(model_name_test)
-        hidden_dim_test = test_config.hidden_size
-        vocab_size_test = test_config.vocab_size
-
-        seq_len = 64
-        batch_size = 2
-        num_pooling_heads_test = 12 if hidden_dim_test % 12 == 0 else 8 if hidden_dim_test % 8 == 0 else 4
-        if num_pooling_heads_test == 4:
-            print(f"Warning: Using {num_pooling_heads_test} pooling heads as 12/8 didn't match hidden dim {hidden_dim_test}")
-
-        dummy_input_ids = torch.randint(100, vocab_size_test, (batch_size, seq_len)).to(device)
-        dummy_attention_mask = torch.ones(batch_size, seq_len, dtype=torch.long).to(device)
-        dummy_attention_mask[0, -5:] = 0
-        dummy_attention_mask[1, -10:] = 0
-
-        model = TextProbNet(
-            model_name=model_name_test,
-            num_pooling_heads=num_pooling_heads_test,
-            dropout_rate=0.1,
-            gradient_checkpointing=False,
-        ).to(device)
-        model.eval()
-
-        with torch.no_grad():
-            scores, attn_weights = model(dummy_input_ids, dummy_attention_mask)
-
-        print("--- Model Test ---")
-        print(f"Using model: {model_name_test}")
-        print(f"Hidden Dim: {model.hidden_dim}")
-        print(f"Num Pooling Heads: {model.num_pooling_heads}")
-        print("Input IDs shape:", dummy_input_ids.shape)
-        print("Attention Mask shape:", dummy_attention_mask.shape)
-        print("Output Scores shape:", scores.shape)
-        print("Output Avg Attention Weights shape:", attn_weights.shape)
-        print("Example Scores:", scores)
-
-        save_dir = "./temp_model_save_mh_v2"
-        if os.path.exists(save_dir):
-            shutil.rmtree(save_dir)
-
-        model.save_pretrained(save_dir)
-
-        loaded_model = TextProbNet.from_pretrained(save_dir).to(device)
-        loaded_model.eval()
-        with torch.no_grad():
-            loaded_scores, loaded_attn_weights = loaded_model(dummy_input_ids, dummy_attention_mask)
-
-        print("\n--- Loaded Model Test ---")
-        print(f"Loaded model name: {loaded_model.model_name}")
-        print(f"Loaded num pooling heads: {loaded_model.num_pooling_heads}")
-        print("Loaded Scores shape:", loaded_scores.shape)
-        print("Loaded Avg Attention Weights shape:", loaded_attn_weights.shape)
-        scores_match = torch.allclose(scores, loaded_scores, atol=1e-6)
-        weights_match = torch.allclose(attn_weights, loaded_attn_weights, atol=1e-6)
-        print(f"Scores match: {scores_match}")
-        print(f"Weights match: {weights_match}")
-        if not scores_match or not weights_match:
-            print("Difference in scores:", torch.abs(scores - loaded_scores).max())
-            print("Difference in weights:", torch.abs(attn_weights - loaded_attn_weights).max())
-
-        shutil.rmtree(save_dir)
-        print(f"\nSuccessfully tested save/load. Cleaned up {save_dir}.")
-
-    except Exception as e:
-        print(f"\n--- Error during Model Test ---")
-        print(f"An error occurred: {e}")
-        import traceback
-        print(traceback.format_exc())
-        if "save_dir" in locals() and os.path.exists(save_dir):
-            try:
-                shutil.rmtree(save_dir)
-                print(f"(Cleaned up {save_dir} after error)")
-            except Exception as cleanup_e:
-                print(f"(Error cleaning up {save_dir}: {cleanup_e})")

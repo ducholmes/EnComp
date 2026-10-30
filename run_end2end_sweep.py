@@ -18,32 +18,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
-from infer_m3 import (
-    DEFAULT_COMPRESS_STRATEGY,
-    DEFAULT_HARD_GATE,
-    DEFAULT_MIN_DELTA,
-    DEFAULT_RECALL_MAX_KEEP_RATIO,
-    DEFAULT_RECALL_MIN_KEEP,
-    DEFAULT_RECALL_MIN_KEEP_RATIO,
-    DEFAULT_T_DOC,
-)
-
-
 DEFAULT_INPUTS = (
     "retrieved/contriever-msmarco_HotpotQA/dev.json",
     "retrieved/contriever-msmarco_2wikimultihop/dev.json",
     "retrieved/contriever-msmarco_NQ/dev.json",
 )
-DEFAULT_BATCH_SIZES = (4, 8)
-DEFAULT_GPU_IDS = ("7", "6", "5", "4")
-FIXED_K = 5
-FIXED_T_DOC = DEFAULT_T_DOC
-FIXED_MIN_DELTA = DEFAULT_MIN_DELTA
-FIXED_HARD_GATE = DEFAULT_HARD_GATE
-FIXED_COMPRESS_STRATEGY = DEFAULT_COMPRESS_STRATEGY
-FIXED_RECALL_MIN_KEEP_RATIO = DEFAULT_RECALL_MIN_KEEP_RATIO
-FIXED_RECALL_MAX_KEEP_RATIO = DEFAULT_RECALL_MAX_KEEP_RATIO
-FIXED_RECALL_MIN_KEEP = DEFAULT_RECALL_MIN_KEEP
+DEFAULT_BATCH_SIZES = (8, 16, 32)
+DEFAULT_GPU_IDS = ("0",)
+FIXED_K = 20
 CHECKPOINT_REQUIRED_FILES = ("custom_config.json", "pytorch_model.bin")
 REQUIRED_METRIC_KEYS = ("total_questions", "exact_match_pct", "f1_pct")
 
@@ -51,13 +33,23 @@ METRIC_PATTERNS = {
     "total_questions": re.compile(r"^Total Questions:\s*(\d+)\s*$"),
     "exact_match_pct": re.compile(r"^Exact Match:\s*([0-9]+(?:\.[0-9]+)?)%\s*$"),
     "f1_pct": re.compile(r"^F1 Score:\s*([0-9]+(?:\.[0-9]+)?)%\s*$"),
-    "compress_sec": re.compile(r"^Compression Time:\s*([0-9]+(?:\.[0-9]+)?)\s*seconds\s*$"),
-    "generate_sec": re.compile(r"^Answer Generation Time:\s*([0-9]+(?:\.[0-9]+)?)\s*seconds\s*$"),
-    "inference_sec": re.compile(r"^Total Inference Time:\s*([0-9]+(?:\.[0-9]+)?)\s*seconds\s*$"),
-    "compression_rate": re.compile(r"^Average Compression Rate:\s*([0-9]+(?:\.[0-9]+)?)\s*$"),
+    "compress_sec": re.compile(
+        r"^Compression Time:\s*([0-9]+(?:\.[0-9]+)?)\s*seconds\s*$"
+    ),
+    "generate_sec": re.compile(
+        r"^Answer Generation Time:\s*([0-9]+(?:\.[0-9]+)?)\s*seconds\s*$"
+    ),
+    "inference_sec": re.compile(
+        r"^Total Inference Time:\s*([0-9]+(?:\.[0-9]+)?)\s*seconds\s*$"
+    ),
+    "compression_rate": re.compile(
+        r"^Average Compression Rate:\s*([0-9]+(?:\.[0-9]+)?)\s*$"
+    ),
     "empty_predictions": re.compile(r"^Empty Predictions:\s*(\d+)/(\d+)\s*$"),
     "peak_vram_gb": re.compile(r"^Peak VRAM Usage:\s*([0-9]+(?:\.[0-9]+)?)\s*GB\s*$"),
-    "peak_vram_allocated_gb": re.compile(r"^Peak VRAM Allocated:\s*([0-9]+(?:\.[0-9]+)?)\s*GB\s*$"),
+    "peak_vram_allocated_gb": re.compile(
+        r"^Peak VRAM Allocated:\s*([0-9]+(?:\.[0-9]+)?)\s*GB\s*$"
+    ),
 }
 
 
@@ -65,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Evaluate every runnable checkpoint under saved/ on HotpotQA, 2Wiki, and NQ dev "
-            "with k=5, t_doc=0.05, recall-adaptive compression, soft gate, and batch sizes 4 and 8 "
+            "with k=20, checkpoint selector settings, and batch sizes 8, 16 and 32 "
             "(reader_batch_size is forced to match batch_size)."
         )
     )
@@ -88,17 +80,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--batch-sizes",
-        nargs=2,
+        nargs=3,
         type=int,
         default=list(DEFAULT_BATCH_SIZES),
-        metavar=("BS1", "BS2"),
-        help="Exactly 2 batch sizes. reader_batch_size will equal batch_size.",
+        metavar=("BS1", "BS2", "BS3"),
+        help="Three batch sizes. reader_batch_size will equal batch_size.",
     )
     parser.add_argument(
         "--gpu-ids",
         nargs="+",
         default=list(DEFAULT_GPU_IDS),
-        help="GPU ids used as a fixed worker pool. Default: 7 6 5 4",
+        help="GPU ids used as a fixed worker pool. Default: visible GPU 0",
     )
     parser.add_argument(
         "--end2end-script",
@@ -195,24 +187,35 @@ def relative_path_text(path: Path, root: Path) -> str:
 def discover_checkpoint_dirs(saved_root: Path) -> List[Path]:
     checkpoint_dirs = set()
 
-    if all((saved_root / file_name).is_file() for file_name in CHECKPOINT_REQUIRED_FILES):
+    if all(
+        (saved_root / file_name).is_file() for file_name in CHECKPOINT_REQUIRED_FILES
+    ):
         checkpoint_dirs.add(saved_root.resolve())
 
     for config_path in saved_root.rglob("custom_config.json"):
         checkpoint_dir = config_path.parent.resolve()
-        if all((checkpoint_dir / file_name).is_file() for file_name in CHECKPOINT_REQUIRED_FILES):
+        if all(
+            (checkpoint_dir / file_name).is_file()
+            for file_name in CHECKPOINT_REQUIRED_FILES
+        ):
             checkpoint_dirs.add(checkpoint_dir)
 
-    return sorted(checkpoint_dirs, key=lambda path: relative_path_text(path, saved_root))
+    return sorted(
+        checkpoint_dirs, key=lambda path: relative_path_text(path, saved_root)
+    )
 
 
-def build_output_stems(checkpoint_dirs: Sequence[Path], saved_root: Path) -> Dict[Path, str]:
+def build_output_stems(
+    checkpoint_dirs: Sequence[Path], saved_root: Path
+) -> Dict[Path, str]:
     buckets: Dict[str, List[Path]] = {}
     stems: Dict[Path, str] = {}
 
     for checkpoint_dir in checkpoint_dirs:
         rel_path = Path(relative_path_text(checkpoint_dir, saved_root))
-        sanitized_parts = [sanitize_name(part) for part in rel_path.parts if part not in {"", "."}]
+        sanitized_parts = [
+            sanitize_name(part) for part in rel_path.parts if part not in {"", "."}
+        ]
         base_stem = "__".join(sanitized_parts) or sanitize_name(checkpoint_dir.name)
         buckets.setdefault(base_stem, []).append(checkpoint_dir)
 
@@ -270,21 +273,7 @@ def run_end2end_once(
         str(batch_size),
         "--k",
         str(FIXED_K),
-        "--t_doc",
-        str(FIXED_T_DOC),
-        "--min_delta",
-        str(FIXED_MIN_DELTA),
-        "--compress_strategy",
-        FIXED_COMPRESS_STRATEGY,
-        "--recall_min_keep_ratio",
-        str(FIXED_RECALL_MIN_KEEP_RATIO),
-        "--recall_max_keep_ratio",
-        str(FIXED_RECALL_MAX_KEEP_RATIO),
-        "--recall_min_keep",
-        str(FIXED_RECALL_MIN_KEEP),
     ]
-    if FIXED_HARD_GATE:
-        cmd.append("--hard_gate")
 
     started_at = iso_now()
     start_perf = time.perf_counter()
@@ -299,13 +288,9 @@ def run_end2end_once(
         log_file.write(f"# dataset={dataset_name}\n")
         log_file.write(f"# batch_size={batch_size}\n")
         log_file.write(f"# k={FIXED_K}\n")
-        log_file.write(f"# t_doc={FIXED_T_DOC}\n")
-        log_file.write(f"# min_delta={FIXED_MIN_DELTA}\n")
-        log_file.write(f"# hard_gate={FIXED_HARD_GATE}\n")
-        log_file.write(f"# compress_strategy={FIXED_COMPRESS_STRATEGY}\n")
-        log_file.write(f"# recall_min_keep_ratio={FIXED_RECALL_MIN_KEEP_RATIO}\n")
-        log_file.write(f"# recall_max_keep_ratio={FIXED_RECALL_MAX_KEEP_RATIO}\n")
-        log_file.write(f"# recall_min_keep={FIXED_RECALL_MIN_KEEP}\n")
+        log_file.write(
+            "# selector_settings_source=checkpoint configuration and objective defaults\n"
+        )
         log_file.write(f"# started_at={started_at}\n\n")
         log_file.flush()
 
@@ -321,7 +306,9 @@ def run_end2end_once(
     finished_at = iso_now()
     runtime_sec = round(time.perf_counter() - start_perf, 2)
     metrics, saw_final_header, log_tail = parse_log_metrics(log_path)
-    parsed_successfully = saw_final_header and all(key in metrics for key in REQUIRED_METRIC_KEYS)
+    parsed_successfully = saw_final_header and all(
+        key in metrics for key in REQUIRED_METRIC_KEYS
+    )
 
     error_message = None
     if completed.returncode != 0:
@@ -335,13 +322,7 @@ def run_end2end_once(
         "batch_size": batch_size,
         "reader_batch_size": batch_size,
         "k": FIXED_K,
-        "t_doc": FIXED_T_DOC,
-        "min_delta": FIXED_MIN_DELTA,
-        "hard_gate": FIXED_HARD_GATE,
-        "compress_strategy": FIXED_COMPRESS_STRATEGY,
-        "recall_min_keep_ratio": FIXED_RECALL_MIN_KEEP_RATIO,
-        "recall_max_keep_ratio": FIXED_RECALL_MAX_KEEP_RATIO,
-        "recall_min_keep": FIXED_RECALL_MIN_KEEP,
+        "selector_settings_source": "checkpoint configuration and objective defaults",
         "gpu_id": str(gpu_id),
         "command": cmd,
         "command_shell": shell_join(cmd),
@@ -384,9 +365,22 @@ def build_checkpoint_payload(
             "output_stem": output_stem,
             "output_json": str(output_json_path),
             "custom_config_path": str(checkpoint_dir / "custom_config.json"),
+            "inference_config": read_optional_json(
+                checkpoint_dir / "inference_config.json"
+            ),
+            "binary_config": read_optional_json(checkpoint_dir / "binary_config.json"),
             "pytorch_model_path": str(checkpoint_dir / "pytorch_model.bin"),
-            "training_args_path": str(checkpoint_dir / "training_args.bin"),
-            "selection_metrics_path": str(selection_metrics_path) if selection_metrics_path.is_file() else None,
+            "training_args_path": str(
+                checkpoint_dir
+                / (
+                    "training_args.json"
+                    if (checkpoint_dir / "training_args.json").is_file()
+                    else "training_args.bin"
+                )
+            ),
+            "selection_metrics_path": str(selection_metrics_path)
+            if selection_metrics_path.is_file()
+            else None,
             "selection_metrics": read_optional_json(selection_metrics_path),
         },
         "config": {
@@ -399,13 +393,7 @@ def build_checkpoint_payload(
             "batch_sizes": list(batch_sizes),
             "reader_batch_size_equals_batch_size": True,
             "k": FIXED_K,
-            "t_doc": FIXED_T_DOC,
-            "min_delta": FIXED_MIN_DELTA,
-            "hard_gate": FIXED_HARD_GATE,
-            "compress_strategy": FIXED_COMPRESS_STRATEGY,
-            "recall_min_keep_ratio": FIXED_RECALL_MIN_KEEP_RATIO,
-            "recall_max_keep_ratio": FIXED_RECALL_MAX_KEEP_RATIO,
-            "recall_min_keep": FIXED_RECALL_MIN_KEEP,
+            "selector_settings_source": "checkpoint configuration and objective defaults",
             "gpu_id": str(gpu_id),
         },
         "runs": [],
@@ -493,7 +481,9 @@ def evaluate_checkpoint(
                 run_result["run_index"] = run_index
                 payload["runs"].append(run_result)
 
-                success_runs = sum(1 for item in payload["runs"] if item["status"] == "success")
+                success_runs = sum(
+                    1 for item in payload["runs"] if item["status"] == "success"
+                )
                 failed_runs = len(payload["runs"]) - success_runs
                 payload["summary"]["completed_runs"] = len(payload["runs"])
                 payload["summary"]["success_runs"] = success_runs
@@ -507,7 +497,9 @@ def evaluate_checkpoint(
                     f1_score = run_result["metrics"].get("f1_pct", "NA")
                     result_suffix = f"success (EM={exact_match}, F1={f1_score})"
                 else:
-                    result_suffix = f"failed ({run_result.get('error', 'unknown error')})"
+                    result_suffix = (
+                        f"failed ({run_result.get('error', 'unknown error')})"
+                    )
 
                 log_message(
                     print_lock,
@@ -518,7 +510,9 @@ def evaluate_checkpoint(
                 )
 
         payload["summary"]["status"] = (
-            "success" if all(item["status"] == "success" for item in payload["runs"]) else "failed"
+            "success"
+            if all(item["status"] == "success" for item in payload["runs"])
+            else "failed"
         )
     except Exception as exc:  # pragma: no cover - defensive checkpoint level guard
         payload["summary"]["status"] = "crashed"
@@ -538,7 +532,9 @@ def evaluate_checkpoint(
         payload["summary"]["failed_runs"] = failed_runs
         payload["summary"]["pending_runs"] = total_runs - len(payload["runs"])
         payload["summary"]["finished_at"] = iso_now()
-        payload["summary"]["runtime_sec"] = round(time.perf_counter() - checkpoint_timer, 2)
+        payload["summary"]["runtime_sec"] = round(
+            time.perf_counter() - checkpoint_timer, 2
+        )
         if payload["summary"]["status"] == "running":
             payload["summary"]["status"] = (
                 "success"
@@ -667,7 +663,9 @@ def main() -> None:
     dataset_specs = build_dataset_specs(input_paths)
     checkpoint_dirs = discover_checkpoint_dirs(saved_root)
     if not checkpoint_dirs:
-        raise SystemExit(f"No runnable checkpoint directories found under: {saved_root}")
+        raise SystemExit(
+            f"No runnable checkpoint directories found under: {saved_root}"
+        )
 
     output_stems = build_output_stems(checkpoint_dirs, saved_root)
 
@@ -679,17 +677,14 @@ def main() -> None:
     print(f"end2end.py: {end2end_path}")
     print(f"GPU worker pool: {', '.join(gpu_ids)}")
     print(f"Fixed k: {FIXED_K}")
-    print(f"Fixed t_doc: {FIXED_T_DOC}")
-    print(f"Fixed min_delta: {FIXED_MIN_DELTA}")
-    print(f"Fixed hard_gate: {FIXED_HARD_GATE}")
-    print(f"Fixed compress_strategy: {FIXED_COMPRESS_STRATEGY}")
-    print(f"Fixed recall_min_keep_ratio: {FIXED_RECALL_MIN_KEEP_RATIO}")
-    print(f"Fixed recall_max_keep_ratio: {FIXED_RECALL_MAX_KEEP_RATIO}")
-    print(f"Fixed recall_min_keep: {FIXED_RECALL_MIN_KEEP}")
+    print("Selector settings: checkpoint configuration and objective defaults")
     print(f"Batch sizes: {', '.join(str(batch_size) for batch_size in batch_sizes)}")
     print(
         "Datasets: "
-        + ", ".join(f"{dataset_spec['name']}={dataset_spec['path']}" for dataset_spec in dataset_specs)
+        + ", ".join(
+            f"{dataset_spec['name']}={dataset_spec['path']}"
+            for dataset_spec in dataset_specs
+        )
     )
     print("=" * 80)
 
@@ -738,7 +733,9 @@ def main() -> None:
 
     print("-" * 80)
     print("Sweep complete.")
-    print(f"Checkpoints: total={len(checkpoint_dirs)}, success={checkpoint_successes}, failed={checkpoint_failures}")
+    print(
+        f"Checkpoints: total={len(checkpoint_dirs)}, success={checkpoint_successes}, failed={checkpoint_failures}"
+    )
     print(
         f"Runs: expected={expected_runs}, success={run_successes}, "
         f"failed={run_failures}, pending={pending_runs}"

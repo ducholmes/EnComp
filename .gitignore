@@ -14,3 +14,9 @@ retrieved/
 compressed_json/
 amor_*
 paper_sections/
+.venv/
+.conda/
+.pytest_cache/
+.ruff_cache/
+.env
+.env.*
