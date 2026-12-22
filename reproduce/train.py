@@ -167,8 +167,9 @@ def train_epochs(args, run_dir, profile, device, use_scaler, checkpoint):
     model = profile.model
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer_options = {"lr": args.lr, "eps": args.adam_epsilon}
-    if args.profile == profiles.LEGACY:
-        optimizer_options["weight_decay"] = args.weight_decay
+    weight_decay = getattr(args, "weight_decay", None)
+    if weight_decay is not None:
+        optimizer_options["weight_decay"] = weight_decay
     optimizer = torch.optim.AdamW(parameters, **optimizer_options)
     scaler = torch.amp.GradScaler(device=device.type, enabled=use_scaler)
     num_batches = len(profile.train_loader)

@@ -1,4 +1,4 @@
-"""Prepare local HotpotQA distractor Parquet files for EnComp."""
+"""Prepare HotpotQA distractor Parquet files for EnComp."""
 
 import argparse
 import json
@@ -10,6 +10,36 @@ from pathlib import Path
 QA_COLUMNS = ("id", "question", "answer", "context")
 TRAIN_COLUMNS = (*QA_COLUMNS, "supporting_facts")
 SPLIT_SEED = 24
+DATASET_ID = "hotpotqa/hotpot_qa"
+DATASET_REVISION = "1908d6afbbead072334abe2965f91bd2709910ab"
+PARQUET_FILES = (
+    "train-00000-of-00002.parquet",
+    "train-00001-of-00002.parquet",
+    "validation-00000-of-00001.parquet",
+)
+
+
+def resolve_distractor_parquet(parquet_dir):
+    parquet_dir = parquet_dir.resolve()
+    paths = []
+    for name in PARQUET_FILES:
+        filename = f"distractor/{name}"
+        local_path = parquet_dir / name
+        if not local_path.is_file():
+            local_path = parquet_dir / filename
+        if not local_path.is_file():
+            from huggingface_hub import hf_hub_download
+
+            print(f"Downloading {DATASET_ID}/{filename} to {parquet_dir}", flush=True)
+            local_path = Path(hf_hub_download(
+                repo_id=DATASET_ID,
+                repo_type="dataset",
+                revision=DATASET_REVISION,
+                filename=filename,
+                local_dir=parquet_dir,
+            ))
+        paths.append(local_path)
+    return paths[:2], paths[2]
 
 
 def iter_rows(path, columns, seen_ids):
@@ -140,17 +170,28 @@ def prepare_hotpotqa(train_paths, validation_path, output_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--train", nargs=2, type=Path, required=True, help="The two train Parquet shards.")
-    parser.add_argument("--validation", type=Path, required=True, help="The official validation Parquet file.")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--train", nargs=2, type=Path, help="The two local train Parquet shards.")
+    source.add_argument("--download-to", type=Path, help="Reuse or download distractor Parquet files in this directory.")
+    parser.add_argument("--validation", type=Path, help="The official local validation Parquet file. Required with --train.")
     parser.add_argument("--output-dir", type=Path, required=True, help="Directory for the JSON and JSONL files.")
     args = parser.parse_args()
+    if args.train is not None and args.validation is None:
+        parser.error("--validation is required with --train")
+    if args.download_to is not None and args.validation is not None:
+        parser.error("--validation cannot be combined with --download-to")
 
     try:
-        counts = prepare_hotpotqa(args.train, args.validation, args.output_dir)
+        train_paths, validation_path = args.train, args.validation
+        if args.download_to is not None:
+            train_paths, validation_path = resolve_distractor_parquet(args.download_to)
+        counts = prepare_hotpotqa(train_paths, validation_path, args.output_dir)
     except ModuleNotFoundError as error:
-        if error.name != "pyarrow":
-            raise
-        parser.exit(1, "error: PyArrow is required. Install it with python -m pip install pyarrow.\n")
+        if error.name == "pyarrow":
+            parser.exit(1, "error: PyArrow is required. Install it with python -m pip install pyarrow.\n")
+        if error.name == "huggingface_hub":
+            parser.exit(1, "error: Install huggingface-hub to download Parquet files from Hugging Face.\n")
+        raise
     except (OSError, ValueError) as error:
         parser.exit(1, f"error: {error}\n")
 

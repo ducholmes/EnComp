@@ -67,6 +67,7 @@ def profile_parser(parser, profile):
         parser.add_argument("--max_sents_for_removal", type=int, default=60)
         parser.add_argument("--num_pooling_heads", type=int, default=8)
         parser.add_argument("--amp_dtype", choices=("auto", "bfloat16", "float16", "none"), default="auto")
+        parser.add_argument("--weight_decay", type=float, help="AdamW weight decay. Defaults to PyTorch AdamW's value.")
         parser.add_argument("--val_infer_batch_size", type=int, default=24)
         parser.add_argument("--val_max_seq_length", type=int, default=3072)
         parser.add_argument("--val_t_doc", type=float, default=0.08)
@@ -81,6 +82,7 @@ def profile_parser(parser, profile):
         parser.add_argument("--rank_margin", type=float, default=0.35)
         parser.add_argument("--rank_weight", type=float, default=1.5)
         parser.add_argument("--zero_anchor_weight", type=float, default=1.0)
+        parser.add_argument("--bce_pos_weight", type=float, default=5.0)
     else:
         margins = (0.3, 0.2, 0.06) if legacy else (0.4, 0.4, 0.02)
         weights = (1.5, 2.0, 0.4) if legacy else (1.0, 1.0, 1.0)
@@ -412,6 +414,7 @@ def prepare_training(args, runtime, tokenizer_source=None):
             zero_anchor_weight=args.zero_anchor_weight, distill_weight=args.distill_weight,
             bce_weight=args.bce_weight, reduction="mean",
         )
+        criterion.doc_pos_weight.fill_(getattr(args, "bce_pos_weight", 5.0))
         loss = functools.partial(
             trainer.compute_amortized_loss, model=model, loss_criterion=criterion,
             device=device, amp_dtype=amp_dtype, sentence_bucket_weights=weights,
