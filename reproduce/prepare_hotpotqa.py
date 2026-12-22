@@ -96,8 +96,8 @@ def format_record(row, path, *, training):
             record["supporting_facts"] = supporting_facts
             return record
 
-        if len(context) != 10:
-            raise ValueError(f"expected 10 distractor passages, found {len(context)}")
+        if not context:
+            raise ValueError("validation question has no context passages")
         record["answers"] = [record.pop("answer")]
         record["ctxs"] = [
             {
