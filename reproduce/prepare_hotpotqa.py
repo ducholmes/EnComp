@@ -113,7 +113,26 @@ def format_record(row, path, *, training):
         raise ValueError(f"{path}: question {row['id']!r}: {error}") from error
 
 
-def prepare_hotpotqa(train_paths, validation_path, output_dir):
+def read_train_ids(path, source_ids):
+    ids = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
+    selected = set(ids)
+    if "" in selected or len(selected) != len(ids):
+        raise ValueError(f"{path}: blank or duplicate question IDs")
+    unknown = selected - source_ids
+    if unknown:
+        raise ValueError(f"{path}: {len(unknown):,} IDs outside the train shards, including {min(unknown)!r}")
+    if len(selected) < 2:
+        raise ValueError(f"{path}: a 90/10 split needs at least two question IDs")
+    return selected
+
+
+def prepare_hotpotqa(train_paths, validation_path, output_dir, *, train_percent=None, train_ids_path=None):
+    if train_ids_path is not None and train_percent is not None:
+        raise ValueError("provide either a train percentage or a train ID file")
+    if train_percent is None:
+        train_percent = 100
+    if not 1 <= train_percent <= 100:
+        raise ValueError("train_percent must be from 1 to 100")
     train_paths = sorted((path.resolve() for path in train_paths), key=lambda path: (path.name, path))
     validation_path = validation_path.resolve()
     if len({*train_paths, validation_path}) != 3:
@@ -121,16 +140,31 @@ def prepare_hotpotqa(train_paths, validation_path, output_dir):
 
     source_ids = set()
     ordered_ids = [row["id"] for path in train_paths for row in iter_rows(path, ("id",), source_ids)]
-    split_index = len(ordered_ids) * 9 // 10
-    if split_index == 0:
-        raise ValueError("at least two train questions are needed for a 90/10 split")
+    total_count = len(ordered_ids)
+    if train_ids_path is not None:
+        requested_ids = read_train_ids(train_ids_path, source_ids)
+        ordered_ids = [row_id for row_id in ordered_ids if row_id in requested_ids]
+        subset_count = len(ordered_ids)
+        selection = str(train_ids_path)
+    else:
+        subset_count = total_count * train_percent // 100
+        if subset_count < 2:
+            raise ValueError(f"{train_percent}% selects {subset_count} questions. A 90/10 split needs at least two.")
+        selection = f"{train_percent}%"
     random.Random(SPLIT_SEED).shuffle(ordered_ids)
+    split_index = subset_count * 9 // 10
+    selected_ids = set(ordered_ids[:subset_count])
     train_ids = set(ordered_ids[:split_index])
+    print(
+        f"Selected {subset_count:,}/{total_count:,} questions ({selection}, split seed {SPLIT_SEED}): "
+        f"{split_index:,} train, {subset_count - split_index:,} internal validation.",
+        flush=True,
+    )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     created = []
     counts = {"train_raw.json": 0, "train_val_raw.json": 0, "inference.jsonl": 0}
-    written_ids = set()
+    seen_ids = set()
 
     try:
         with ExitStack() as stack:
@@ -143,18 +177,20 @@ def prepare_hotpotqa(train_paths, validation_path, output_dir):
             for name in ("train_raw.json", "train_val_raw.json"):
                 outputs[name].write("[")
             for path in train_paths:
-                for row in iter_rows(path, TRAIN_COLUMNS, written_ids):
+                for row in iter_rows(path, TRAIN_COLUMNS, seen_ids):
+                    if row["id"] not in selected_ids:
+                        continue
                     name = "train_raw.json" if row["id"] in train_ids else "train_val_raw.json"
                     record = format_record(row, path, training=True)
                     separator = ",\n" if counts[name] else "\n"
                     outputs[name].write(separator + json.dumps(record, ensure_ascii=False))
                     counts[name] += 1
-            if written_ids != source_ids:
+            if seen_ids != source_ids:
                 raise ValueError("train question IDs changed between reading and writing the split")
             for name in ("train_raw.json", "train_val_raw.json"):
                 outputs[name].write("\n]\n")
 
-            for row in iter_rows(validation_path, QA_COLUMNS, written_ids):
+            for row in iter_rows(validation_path, QA_COLUMNS, seen_ids):
                 record = format_record(row, validation_path, training=False)
                 outputs["inference.jsonl"].write(json.dumps(record) + "\n")
                 counts["inference.jsonl"] += 1
@@ -174,18 +210,29 @@ def main():
     source.add_argument("--train", nargs=2, type=Path, help="The two local train Parquet shards.")
     source.add_argument("--download-to", type=Path, help="Reuse or download distractor Parquet files in this directory.")
     parser.add_argument("--validation", type=Path, help="The official local validation Parquet file. Required with --train.")
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument(
+        "--train-percent", type=int,
+        help="Integer percentage of train questions to sample before the 90/10 split (1–100, default: 100).",
+    )
+    subset.add_argument("--train-ids", type=Path, help="File of selected train question IDs, one ID per line.")
     parser.add_argument("--output-dir", type=Path, required=True, help="Directory for the JSON and JSONL files.")
     args = parser.parse_args()
     if args.train is not None and args.validation is None:
         parser.error("--validation is required with --train")
     if args.download_to is not None and args.validation is not None:
         parser.error("--validation cannot be combined with --download-to")
+    if args.train_percent is not None and not 1 <= args.train_percent <= 100:
+        parser.error("--train-percent must be from 1 to 100")
 
     try:
         train_paths, validation_path = args.train, args.validation
         if args.download_to is not None:
             train_paths, validation_path = resolve_distractor_parquet(args.download_to)
-        counts = prepare_hotpotqa(train_paths, validation_path, args.output_dir)
+        counts = prepare_hotpotqa(
+            train_paths, validation_path, args.output_dir,
+            train_percent=args.train_percent, train_ids_path=args.train_ids,
+        )
     except ModuleNotFoundError as error:
         if error.name == "pyarrow":
             parser.exit(1, "error: PyArrow is required. Install it with python -m pip install pyarrow.\n")

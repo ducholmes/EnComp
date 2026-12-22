@@ -188,6 +188,7 @@ def train_epochs(args, run_dir, profile, device, use_scaler, checkpoint):
             )
     scheduler = get_linear_schedule_with_warmup(optimizer, args.warmup_steps, total_steps)
     manifest_fingerprint = checkpoints.file_fingerprint(run_dir / "run.json")
+    checkpoint_path = run_dir / "last.pt"
 
     progress = {"epoch": 0, "batches": 0, "global_step": 0, "train_loss": 0.0, "ranking": []}
     epoch_rng = resume_rng = None
@@ -209,7 +210,7 @@ def train_epochs(args, run_dir, profile, device, use_scaler, checkpoint):
               f"global_step {progress['global_step']}", flush=True)
 
     def save():
-        checkpoints.save_tensors(run_dir / "last.pt", {
+        checkpoints.save_tensors(checkpoint_path, {
             "version": checkpoints.FORMAT_VERSION,
             "manifest": manifest_fingerprint,
             "model": model.state_dict(),
@@ -221,6 +222,7 @@ def train_epochs(args, run_dir, profile, device, use_scaler, checkpoint):
             "epoch_rng": epoch_rng,
             "rng": checkpoints.capture_rng(args.profile, device),
         })
+        print(f"Saved checkpoint at global_step={progress['global_step']}: {checkpoint_path}", flush=True)
 
     if progress["epoch"] >= args.num_epochs:
         print(f"Run already completed all {args.num_epochs} epochs", flush=True)
@@ -289,7 +291,7 @@ def train_epochs(args, run_dir, profile, device, use_scaler, checkpoint):
             best = ranking[0]
             print(f"Best snapshot: epoch {best['epoch']}, metrics {best['metrics']}", flush=True)
 
-    print(f"Training complete. Resume checkpoint: {run_dir / 'last.pt'}", flush=True)
+    print(f"Training complete. Resume checkpoint: {checkpoint_path}", flush=True)
 
 
 def run_worker(cli, run_dir, seed):
