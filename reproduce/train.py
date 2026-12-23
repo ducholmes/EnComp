@@ -209,7 +209,11 @@ def train_epochs(args, run_dir, profile, device, use_scaler, checkpoint):
         print(f"Resume at epoch {progress['epoch'] + 1}, batch {progress['batches']}, "
               f"global_step {progress['global_step']}", flush=True)
 
+    verify_checkpoint = True
+    verify_snapshot = True
+
     def save():
+        nonlocal verify_checkpoint
         checkpoints.save_tensors(checkpoint_path, {
             "version": checkpoints.FORMAT_VERSION,
             "manifest": manifest_fingerprint,
@@ -221,10 +225,12 @@ def train_epochs(args, run_dir, profile, device, use_scaler, checkpoint):
             "progress": progress,
             "epoch_rng": epoch_rng,
             "rng": checkpoints.capture_rng(args.profile, device),
-        })
+        }, verify=verify_checkpoint)
+        verify_checkpoint = False
         print(f"Saved checkpoint at global_step={progress['global_step']}: {checkpoint_path}", flush=True)
 
     if progress["epoch"] >= args.num_epochs:
+        checkpoints.record_checkpoint_files(run_dir, progress["ranking"])
         print(f"Run already completed all {args.num_epochs} epochs", flush=True)
         return
 
@@ -281,7 +287,10 @@ def train_epochs(args, run_dir, profile, device, use_scaler, checkpoint):
             )}
         ranking, evicted = checkpoints.save_candidate(
             run_dir, model, epoch + 1, metrics, profile.selection_key, progress["ranking"], profile.top_k,
+            verify=verify_snapshot,
         )
+        if ranking is not progress["ranking"]:
+            verify_snapshot = False
         progress.update(epoch=epoch + 1, batches=0, train_loss=0.0, ranking=ranking)
         epoch_rng = None
         save()
@@ -291,6 +300,7 @@ def train_epochs(args, run_dir, profile, device, use_scaler, checkpoint):
             best = ranking[0]
             print(f"Best snapshot: epoch {best['epoch']}, metrics {best['metrics']}", flush=True)
 
+    checkpoints.record_checkpoint_files(run_dir, progress["ranking"])
     print(f"Training complete. Resume checkpoint: {checkpoint_path}", flush=True)
 
 

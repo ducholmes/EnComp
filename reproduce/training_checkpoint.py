@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 FORMAT_VERSION = 1
 CHECKPOINT_INTERVAL = 300
+FILES_MANIFEST = "checkpoint_files.json"
 
 
 def read_json(path):
@@ -19,7 +20,24 @@ def read_json(path):
         return json.load(handle)
 
 
-def _atomic_write(path, mode, write):
+def checked_file_size(path, expected_size=None):
+    try:
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if not stream.read(1) or (expected_size is not None and size != expected_size):
+                raise ValueError(f"{path}: invalid size {size}, expected {expected_size or 'non-empty file'}")
+    except OSError as error:
+        raise OSError(f"Could not read checkpoint file {path}: {error}") from error
+    return size
+
+
+def record_checkpoint_files(run_dir, ranking):
+    paths = ["last.pt", *(f"snapshots/{entry['snapshot']}" for entry in ranking)]
+    sizes = {name: checked_file_size(run_dir / name) for name in paths}
+    write_json(run_dir / FILES_MANIFEST, sizes)
+
+
+def _atomic_write(path, mode, write, *, verify=False):
     kwargs = {"encoding": "utf-8"} if mode == "w" else {}
     temporary_path = None
     try:
@@ -29,7 +47,11 @@ def _atomic_write(path, mode, write):
             write(handle)
             handle.flush()
             os.fsync(handle.fileno())
+            if verify:
+                size = os.fstat(handle.fileno()).st_size
         os.replace(temporary_path, path)
+        if verify:
+            checked_file_size(path, size)
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
@@ -39,10 +61,10 @@ def write_json(path, payload):
     _atomic_write(path, "w", lambda handle: json.dump(payload, handle, indent=2))
 
 
-def save_tensors(path, payload):
+def save_tensors(path, payload, *, verify=False):
     import torch
 
-    _atomic_write(path, "wb", lambda handle: torch.save(payload, handle))
+    _atomic_write(path, "wb", lambda handle: torch.save(payload, handle), verify=verify)
 
 
 def load_tensors(path):
@@ -134,7 +156,7 @@ def restore_rng(state, profile):
     _collator_rng(profile).setstate(state["collator"])
 
 
-def save_candidate(run_dir, model, epoch, metrics, selection_key, ranking, limit):
+def save_candidate(run_dir, model, epoch, metrics, selection_key, ranking, limit, *, verify=False):
     """Stage a ranked snapshot. The resume checkpoint commits the new ranking."""
     if not limit or metrics is None:
         return ranking, None
@@ -151,7 +173,7 @@ def save_candidate(run_dir, model, epoch, metrics, selection_key, ranking, limit
         "epoch": epoch,
         "metrics": metrics,
         "state_dict": {name: tensor.detach().cpu() for name, tensor in model.state_dict().items()},
-    })
+    }, verify=verify)
     entry = {"epoch": epoch, "metrics": metrics, "selection_key": key, "snapshot": name}
     ranked = sorted([*ranking, entry], key=lambda item: tuple(item["selection_key"]), reverse=True)
     evicted = ranked.pop() if len(ranked) > limit else None
