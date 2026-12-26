@@ -1,0 +1,2 @@
+# Install with --no-build-isolation after the Colab PyTorch and build dependencies.
+flash-attn==2.8.3.post2
