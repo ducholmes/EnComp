@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import logging
 from pathlib import Path
 import sys
 
@@ -115,6 +116,14 @@ def main(argv=None):
     parser.add_argument("--limit", type=positive_int)
     parser.add_argument("--resume", action="store_true", help="checkpoint after each question and resume compatible runs")
     args = parser.parse_args(argv)
+
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s | %(message)s", datefmt="%H:%M:%S"))
+    for name in ("rag_pipeline.pipeline", "rag_pipeline.experiment_resume"):
+        progress_logger = logging.getLogger(name)
+        progress_logger.setLevel(logging.INFO)
+        progress_logger.addHandler(handler)
+        progress_logger.propagate = False
 
     try:
         from rag_pipeline._artifacts import new_directory
